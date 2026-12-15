@@ -277,7 +277,7 @@ export class ImageMode
         subscription: {
           handler: this.messageHandler.handleCompressedVideo,
           shouldSubscribe: this.imageShouldSubscribe,
-          filterQueue: this.#filterMessageQueue.bind(this),
+          // H.264 delta frames depend on every preceding frame since the IDR.
         },
       },
     ];

@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { VideoPlayer } from "../VideoPlayer";
 import { H264 } from "./H264";
 
 describe("H264", () => {
@@ -155,4 +156,48 @@ describe("H264", () => {
 
     expect(H264.IsKeyframe(keyframeData)).toBe(false);
   });
+});
+
+describe("H264 VideoPlayer decoder selection", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
+
+  afterEach(() => {
+    if (original) {
+      Object.defineProperty(globalThis, "VideoDecoder", original);
+    } else {
+      Reflect.deleteProperty(globalThis, "VideoDecoder");
+    }
+  });
+
+  it.each([true, false])(
+    "uses the supported configuration (hardware available: %s)",
+    async (hardware) => {
+      const configure = jest.fn();
+      const isConfigSupported = jest.fn(async (config: VideoDecoderConfig) => ({
+        supported: hardware || config.hardwareAcceleration == undefined,
+      }));
+      Object.defineProperty(globalThis, "VideoDecoder", {
+        configurable: true,
+        value: Object.assign(
+          jest.fn(() => ({ configure })),
+          { isConfigSupported },
+        ),
+      });
+
+      const player = new VideoPlayer();
+      const config = { codec: "avc1.4d601f" };
+      await player.init(config);
+
+      const expected = {
+        ...config,
+        optimizeForLatency: true,
+        ...(hardware ? { hardwareAcceleration: "prefer-hardware" } : {}),
+      };
+      expect(isConfigSupported).toHaveBeenCalledTimes(hardware ? 1 : 2);
+      expect(isConfigSupported).toHaveBeenLastCalledWith(expected);
+      expect(configure).toHaveBeenCalledWith(expected);
+      expect(player.decoderConfig()).toEqual(expected);
+      expect(config).toEqual({ codec: "avc1.4d601f" });
+    },
+  );
 });

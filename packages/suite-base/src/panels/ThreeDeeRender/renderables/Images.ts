@@ -146,7 +146,7 @@ export class Images extends SceneExtension<ImageRenderable> {
         schemaNames: COMPRESSED_VIDEO_DATATYPES,
         subscription: {
           handler: this.#handleCompressedVideo,
-          filterQueue: onlyLastByTopicMessage,
+          // H.264 delta frames depend on every preceding frame since the IDR.
         },
       },
     ];
