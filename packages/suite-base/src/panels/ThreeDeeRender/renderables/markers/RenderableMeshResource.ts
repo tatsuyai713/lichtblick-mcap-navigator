@@ -17,6 +17,31 @@ import { disposeMeshesRecursive } from "../../dispose";
 import { Marker } from "../../ros";
 import { removeLights, replaceMaterials } from "../models";
 
+// Match S1 segment events to existing URDF visuals, including older MCAP cube messages.
+type Led = { materials: Set<THREE.MeshStandardMaterial>; color?: Marker["color"] };
+const panels = new WeakMap<IRenderer, Map<string, Led>>();
+function segment(renderer: IRenderer, marker: Marker): Led {
+  let map = panels.get(renderer);
+  if (!map) { map = new Map(); panels.set(renderer, map); }
+  const { x, y, z } = marker.pose.position;
+  const key = [renderer.normalizeFrameId(marker.header.frame_id), ...[x,y,z].map(v => Math.round(v*1e6))].join("/");
+  let led = map.get(key);
+  if (!led) { led = { materials: new Set() }; map.set(key, led); }
+  return led;
+}
+function illuminate(material: THREE.MeshStandardMaterial, color?: Marker["color"]): void {
+  material.color.setRGB(0.005, 0.006, 0.007);
+  material.emissive.setRGB(0, 0, 0);
+  if (color && color.a > 0) rgbToThreeColor(material.emissive, color);
+}
+export function applyS1Led(renderer: IRenderer, marker: Marker): boolean {
+  if (marker.ns !== "s1" || !marker.header.frame_id.endsWith("_led_link")) return false;
+  const led = segment(renderer, marker);
+  led.color = marker.action === 2 ? undefined : marker.color;
+  for (const material of led.materials) illuminate(material, led.color);
+  return true;
+}
+
 const MESH_FETCH_FAILED = "MESH_FETCH_FAILED";
 
 export class RenderableMeshResource extends RenderableMarker {
@@ -26,25 +51,32 @@ export class RenderableMeshResource extends RenderableMarker {
 
   /** Track updates to avoid race conditions when asynchronously loading models */
   #updateId = 0;
+  #led?: Led;
 
   public constructor(
     topic: string,
     marker: Marker,
     receiveTime: bigint | undefined,
     renderer: IRenderer,
-    options?: { referenceUrl?: string },
+    options?: { referenceUrl?: string; s1Led?: boolean },
   ) {
     super(topic, marker, receiveTime, renderer);
 
     this.#material = makeStandardMaterial(marker.color);
     this.#referenceUrl = options?.referenceUrl;
     this.update(marker, receiveTime, true);
+    if (options?.s1Led) {
+      this.#led = segment(renderer, marker);
+      this.#led.materials.add(this.#material);
+      illuminate(this.#material, this.#led.color);
+    }
   }
 
   public override dispose(): void {
     if (this.#mesh) {
       disposeMeshesRecursive(this.#mesh);
     }
+    this.#led?.materials.delete(this.#material);
     this.#material.dispose();
   }
 

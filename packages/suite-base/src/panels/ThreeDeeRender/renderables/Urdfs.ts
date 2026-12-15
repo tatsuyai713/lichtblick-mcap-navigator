@@ -968,6 +968,7 @@ export class Urdfs extends SceneExtension<UrdfRenderable> {
 
       if (renderVisual) {
         for (let i = 0; i < link.visuals.length; i++) {
+          if (link.visuals[i]?.material?.name === "s1_off_gimbal_left_led") continue;
           createChild(frameId, i, link.visuals[i]!);
         }
       }
@@ -1096,10 +1097,12 @@ function createRenderable(args: {
     case "mesh": {
       const isCollada = visual.geometry.filename.toLowerCase().endsWith(".dae");
       // Use embedded materials if the mesh is a Collada file
-      const embedded = isCollada ? EmbeddedMaterialUsage.Use : EmbeddedMaterialUsage.Ignore;
+      const isLed = visual.material?.name?.startsWith("s1_off_");
+      const embedded = isCollada && !isLed ? EmbeddedMaterialUsage.Use : EmbeddedMaterialUsage.Ignore;
       const marker = createMeshMarker(frameId, pose, embedded, visual.geometry, baseUrl, color);
       return new RenderableMeshResource(name, marker, undefined, renderer, {
         referenceUrl: baseUrl,
+        s1Led: isLed,
       });
     }
     default:

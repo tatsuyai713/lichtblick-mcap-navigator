@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { applyS1Led } from "./markers/RenderableMeshResource";
 import { t } from "i18next";
 import * as _ from "lodash-es";
 
@@ -211,6 +212,7 @@ export class Markers extends SceneExtension<TopicMarkers> {
   };
 
   #addMarker(topic: string, marker: Marker, receiveTime: bigint): void {
+    if (topic.endsWith("/markers") && applyS1Led(this.renderer, marker)) return;
     const topicMarkers = this.#getTopicMarkers(topic, marker, receiveTime);
     const prevNsCount = topicMarkers.namespaces.size;
     topicMarkers.addMarkerMessage(marker, receiveTime);
