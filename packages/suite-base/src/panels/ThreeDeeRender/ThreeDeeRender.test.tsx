@@ -13,7 +13,10 @@ import { act, render, waitFor } from "@testing-library/react";
 import { Topic } from "@lichtblick/suite";
 import { BuiltinPanelExtensionContext } from "@lichtblick/suite-base/components/PanelExtensionAdapter";
 import { useAnalytics } from "@lichtblick/suite-base/context/AnalyticsContext";
-import { DEFAULT_FOLLOW_MODE } from "@lichtblick/suite-base/panels/ThreeDeeRender/constants";
+import {
+  DEFAULT_FOLLOW_MODE,
+  MAX_TRANSFORM_MESSAGES,
+} from "@lichtblick/suite-base/panels/ThreeDeeRender/constants";
 import type { MessageEvent } from "@lichtblick/suite-base/players/types";
 import MessageEventBuilder from "@lichtblick/suite-base/testing/builders/MessageEventBuilder";
 import RenderStateBuilder from "@lichtblick/suite-base/testing/builders/RenderStateBuilder";
@@ -21,7 +24,6 @@ import RenderStateBuilder from "@lichtblick/suite-base/testing/builders/RenderSt
 import { Renderer } from "./Renderer";
 import { ThreeDeeRender } from "./ThreeDeeRender";
 import { DEFAULT_CAMERA_STATE } from "./camera";
-import { MAX_TRANSFORM_MESSAGES } from "./constants";
 import type { InterfaceMode, ThreeDeeRenderProps } from "./types";
 
 // three.js modules
@@ -98,6 +100,7 @@ const createMockRenderer = (overrides?: Record<string, any>) => {
       setPublishClickType: jest.fn(),
       publishClickType: "point",
     },
+    settleVideoDecodes: jest.fn().mockResolvedValue(undefined),
   };
 
   return { ...defaultRenderer, ...overrides };
@@ -131,6 +134,7 @@ const createMockContext = (
     unstable_fetchAsset: jest.fn(),
     unstable_setMessagePathDropConfig: jest.fn(),
     unstable_subscribeMessageRange: jest.fn(),
+    unstable_setAlert: jest.fn(),
     dataSourceProfile: "ros1",
     layout: {
       addPanel: jest.fn(),
@@ -351,6 +355,133 @@ describe("ThreeDeeRender", () => {
     expect(mockedRenderer).toHaveBeenCalled();
     const rendererCall = mockedRenderer.mock.calls[0]?.[0];
     expect(rendererCall?.customCameraModels).toBe(customCameraModels);
+  });
+
+  describe("seek render barrier", () => {
+    function deferred<T>() {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+    it("invokes done immediately for non-seek frames", async () => {
+      const customRendererInstance = createMockRenderer();
+      jest.mocked(Renderer).mockImplementationOnce(() => customRendererInstance as any);
+
+      const mockContext = createMockContext();
+      const props = setup({}, mockContext);
+      render(<ThreeDeeRender {...props} />);
+
+      await waitFor(() => {
+        expect(mockContext.onRender).toBeDefined();
+      });
+
+      const done = jest.fn();
+      act(() => {
+        mockContext.onRender!(
+          {
+            topics: [],
+            currentFrame: [],
+            currentTime: { sec: 0, nsec: 1 },
+          },
+          done,
+        );
+      });
+
+      await waitFor(() => {
+        expect(done).toHaveBeenCalledTimes(1);
+      });
+      expect(customRendererInstance.settleVideoDecodes).not.toHaveBeenCalled();
+    });
+
+    it("defers done on seek frames until video decode settles", async () => {
+      const settle = deferred<void>();
+      const customRendererInstance = createMockRenderer({
+        settleVideoDecodes: jest.fn().mockImplementation(async () => {
+          await settle.promise;
+        }),
+      });
+      jest.mocked(Renderer).mockImplementationOnce(() => customRendererInstance as any);
+
+      const mockContext = createMockContext();
+      const props = setup({}, mockContext);
+      render(<ThreeDeeRender {...props} />);
+
+      await waitFor(() => {
+        expect(mockContext.onRender).toBeDefined();
+      });
+
+      const done = jest.fn();
+      act(() => {
+        mockContext.onRender!(
+          {
+            topics: [],
+            currentFrame: [],
+            currentTime: { sec: 0, nsec: 2 },
+            didSeek: true,
+          },
+          done,
+        );
+      });
+
+      await waitFor(() => {
+        expect(customRendererInstance.settleVideoDecodes).toHaveBeenCalledTimes(1);
+      });
+      expect(done).not.toHaveBeenCalled();
+
+      await act(async () => {
+        settle.resolve();
+        await settle.promise;
+      });
+
+      expect(done).toHaveBeenCalledTimes(1);
+    });
+
+    it("releases done when settleVideoDecodes rejects", async () => {
+      const settle = deferred<void>();
+      const customRendererInstance = createMockRenderer({
+        settleVideoDecodes: jest.fn().mockImplementation(async () => {
+          await settle.promise;
+        }),
+      });
+      jest.mocked(Renderer).mockImplementationOnce(() => customRendererInstance as any);
+
+      const mockContext = createMockContext();
+      const props = setup({}, mockContext);
+      render(<ThreeDeeRender {...props} />);
+
+      await waitFor(() => {
+        expect(mockContext.onRender).toBeDefined();
+      });
+
+      const done = jest.fn();
+      act(() => {
+        mockContext.onRender!(
+          {
+            topics: [],
+            currentFrame: [],
+            currentTime: { sec: 0, nsec: 3 },
+            didSeek: true,
+          },
+          done,
+        );
+      });
+
+      await waitFor(() => {
+        expect(customRendererInstance.settleVideoDecodes).toHaveBeenCalledTimes(1);
+      });
+      expect(done).not.toHaveBeenCalled();
+
+      await act(async () => {
+        settle.reject(new Error("decode failed"));
+        await Promise.resolve();
+      });
+
+      expect(done).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("transfom topic preloading", () => {
@@ -1038,89 +1169,121 @@ describe("ThreeDeeRender", () => {
       const loadingElement = container.querySelector('[class*="loadingTransforms"]');
       expect(loadingElement).not.toBeInTheDocument();
     });
+  });
 
-    it("passes allFrames to handleSeek when seeking", async () => {
+  describe("transform preload alert", () => {
+    const TRANSFORM_ALERT_ID = "transform-preload";
+
+    const lastAlertFor = (mockContext: BuiltinPanelExtensionContext, alertId: string): unknown => {
+      const calls = (mockContext.unstable_setAlert as jest.Mock).mock.calls.filter(
+        (call) => call[0] === alertId,
+      );
+      return calls.at(-1)?.[1];
+    };
+
+    it("surfaces an info alert when a transform topic exists and preloading is disabled", async () => {
       // Given
-      const topicName = "/tf";
-      const messages = buildTfMessages({
-        topic: topicName,
-        count: 50,
-      });
-
       const topics = [
-        RenderStateBuilder.topic({ name: topicName, schemaName: "tf2_msgs/TFMessage" }),
+        RenderStateBuilder.topic({ name: "/tf", schemaName: "tf2_msgs/TFMessage" }),
+        RenderStateBuilder.topic({ name: "/other", schemaName: "std_msgs/String" }),
       ];
-
-      const mockBatchIterator = {
-        async *[Symbol.asyncIterator]() {
-          yield messages;
-        },
-      };
-
-      const customRendererInstance = createMockRenderer({
-        schemaSubscriptions: new Map([["tf2_msgs/TFMessage", [{ preload: true }]]]),
-        currentTime: 0n,
-      });
-
-      jest.mocked(Renderer).mockImplementationOnce(() => customRendererInstance as any);
-
-      const mockContext = createPreloadingContext({
-        onSubscribe: (args: any) => {
-          void args.onNewRangeIterator?.(mockBatchIterator);
-        },
-      });
-
+      const mockContext = createMockContext();
       const props = setup({}, mockContext);
 
-      // When
       render(<ThreeDeeRender {...props} />);
-
       await waitFor(() => {
-        expect(customRendererInstance.setTopics).toBeDefined();
         expect(mockContext.onRender).toBeDefined();
       });
 
+      // When
       act(() => {
-        mockContext.onRender!(
-          {
-            topics,
-            currentFrame: [],
-            currentTime: { sec: 100, nsec: 0 },
-          },
-          jest.fn(),
-        );
+        mockContext.onRender!({ topics }, jest.fn());
       });
 
-      // Wait for initial load
-      await waitFor(
-        () => {
-          expect(customRendererInstance.handleAllFramesMessages).toHaveBeenCalled();
-        },
-        { timeout: 2000 },
-      );
-
-      // When - Trigger seek
-      act(() => {
-        mockContext.onRender!(
-          {
-            topics,
-            currentFrame: [],
-            currentTime: { sec: 50, nsec: 0 },
-            didSeek: true,
-          },
-          jest.fn(),
-        );
-      });
-
-      // Then - handleSeek should be called with allFrames
+      // Then
       await waitFor(() => {
-        expect(customRendererInstance.handleSeek).toHaveBeenCalledWith(
-          expect.any(BigInt),
-          expect.any(Array),
+        expect(lastAlertFor(mockContext, TRANSFORM_ALERT_ID)).toEqual(
+          expect.objectContaining({
+            severity: "info",
+            message: expect.any(String),
+            tip: expect.any(String),
+          }),
         );
-        const seekCall = customRendererInstance.handleSeek.mock.calls[0];
-        expect(seekCall?.[1]).toHaveLength(50);
       });
+    });
+
+    it("clears the alert when a transform topic exists but preloading is enabled", async () => {
+      // Given
+      const topics = [RenderStateBuilder.topic({ name: "/tf", schemaName: "tf2_msgs/TFMessage" })];
+      const mockContext = createMockContext({
+        initialState: {
+          scene: {
+            transforms: {
+              enablePreloading: true,
+            },
+          },
+        },
+      });
+      const props = setup({}, mockContext);
+
+      render(<ThreeDeeRender {...props} />);
+      await waitFor(() => {
+        expect(mockContext.onRender).toBeDefined();
+      });
+      (mockContext.unstable_setAlert as jest.Mock).mockClear();
+
+      // When
+      act(() => {
+        mockContext.onRender!({ topics }, jest.fn());
+      });
+
+      // Then
+      await waitFor(() => {
+        expect(mockContext.unstable_setAlert).toHaveBeenCalledWith(TRANSFORM_ALERT_ID, undefined);
+      });
+      expect(lastAlertFor(mockContext, TRANSFORM_ALERT_ID)).toBeUndefined();
+    });
+
+    it("does not show the alert when no transform topic exists", async () => {
+      // Given
+      const topics = [RenderStateBuilder.topic({ name: "/other", schemaName: "std_msgs/String" })];
+      const mockContext = createMockContext();
+      const props = setup({}, mockContext);
+
+      render(<ThreeDeeRender {...props} />);
+      await waitFor(() => {
+        expect(mockContext.onRender).toBeDefined();
+      });
+
+      // When
+      act(() => {
+        mockContext.onRender!({ topics }, jest.fn());
+      });
+
+      // Then
+      await waitFor(() => {
+        expect(mockContext.unstable_setAlert).toHaveBeenCalledWith(TRANSFORM_ALERT_ID, undefined);
+      });
+      expect(lastAlertFor(mockContext, TRANSFORM_ALERT_ID)).toBeUndefined();
+    });
+
+    it("does not throw when the host does not provide unstable_setAlert", async () => {
+      // Given
+      const topics = [RenderStateBuilder.topic({ name: "/tf", schemaName: "tf2_msgs/TFMessage" })];
+      const mockContext = createMockContext({ unstable_setAlert: undefined });
+      const props = setup({}, mockContext);
+
+      render(<ThreeDeeRender {...props} />);
+      await waitFor(() => {
+        expect(mockContext.onRender).toBeDefined();
+      });
+
+      // When / Then
+      expect(() => {
+        act(() => {
+          mockContext.onRender!({ topics }, jest.fn());
+        });
+      }).not.toThrow();
     });
   });
 });

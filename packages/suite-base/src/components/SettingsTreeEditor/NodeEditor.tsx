@@ -26,6 +26,7 @@ import {
   SettingsTreeField,
   SettingsTreeNode,
   SettingsTreeNodeActionItem,
+  SettingsTreeNodes,
 } from "@lichtblick/suite";
 import { HighlightedText } from "@lichtblick/suite-base/components/HighlightedText";
 import { useStyles } from "@lichtblick/suite-base/components/SettingsTreeEditor/NodeEditor.style";
@@ -43,7 +44,7 @@ import { FieldEditor } from "./FieldEditor";
 import { NodeActionsMenu } from "./NodeActionsMenu";
 import { VisibilityToggle } from "./VisibilityToggle";
 import { icons } from "./icons";
-import { prepareSettingsNodes } from "./utils";
+import { filterTreeNodes, prepareSettingsNodes } from "./utils";
 
 function ExpansionArrow({ expanded }: Readonly<{ expanded: boolean }>): React.JSX.Element {
   const { classes } = useStyles();
@@ -82,12 +83,27 @@ const getSelectVisibilityFilterField = (t: TFunction<"settingsEditor">) =>
     options: SelectVisibilityFilterOptions(t),
   }) as const;
 
+export const handleDropNode = (
+  item: DragItem,
+  targetPath: readonly string[],
+  actionHandler: (action: SettingsTreeAction) => void,
+): void => {
+  actionHandler({
+    action: "reorder-node",
+    payload: {
+      path: item.path,
+      targetPath,
+    },
+  });
+};
+
 function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Element {
   const { actionHandler, defaultOpen = true, filter, focusedPath, settings = {} } = props;
   const [state, setState] = useImmer<NodeEditorState>({
     editing: false,
     focusedPath: undefined,
     open: defaultOpen,
+    textFilter: "",
     visibilityFilter: "all",
   });
   const { renderSettingsStatusButton } = useAppContext();
@@ -131,13 +147,7 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
         );
       },
       drop: (item: DragItem, _monitor) => {
-        actionHandler({
-          action: "reorder-node",
-          payload: {
-            path: item.path,
-            targetPath: props.path,
-          },
-        });
+        handleDropNode(item, props.path, actionHandler);
       },
       collect: (monitor: DropTargetMonitor<DragItem, void>) => ({
         isOver: monitor.isOver(),
@@ -151,6 +161,14 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
     if (action.action === "update" && action.payload.input === "select") {
       setState((draft) => {
         draft.visibilityFilter = action.payload.value as SelectVisibilityFilterValue;
+      });
+    }
+  };
+
+  const textFilterHandler = (action: SettingsTreeAction) => {
+    if (action.action === "update" && action.payload.input === "string") {
+      setState((draft) => {
+        draft.textFilter = action.payload.value as string;
       });
     }
   };
@@ -221,12 +239,20 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
 
   const preparedNodes = useMemo(() => prepareSettingsNodes(children ?? {}), [children]);
 
-  const filteredNodes = useMemo(() => {
+  const visibilityFilteredNodes = useMemo(() => {
     if (!filterFn) {
       return preparedNodes;
     }
     return preparedNodes.filter(([, child]) => filterFn(child));
   }, [preparedNodes, filterFn]);
+
+  const filteredNodes = useMemo(() => {
+    if (state.textFilter.length === 0) {
+      return visibilityFilteredNodes;
+    }
+    const nodesRecord: Immutable<SettingsTreeNodes> = Object.fromEntries(visibilityFilteredNodes);
+    return prepareSettingsNodes(filterTreeNodes(nodesRecord, state.textFilter));
+  }, [visibilityFilteredNodes, state.textFilter]);
 
   const childNodes = useMemo(() => {
     return filterMap(filteredNodes, ([key, child]) => (
@@ -293,8 +319,8 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
     ? renderSettingsStatusButton(settings)
     : undefined;
 
-  // Determine the item to render in the icon slot
-  // If there's an error we render the error dot, otherwise we render the provided IconComponent
+  const isDragHandleIcon = settings.icon === "DragHandle" && isReorderable;
+
   const iconItem = useMemo(() => {
     if (props.settings?.error) {
       return (
@@ -317,7 +343,7 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
       );
     }
 
-    if (IconComponent) {
+    if (IconComponent && !isDragHandleIcon) {
       return (
         <IconComponent
           fontSize="small"
@@ -331,7 +357,23 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
     }
 
     return <></>;
-  }, [IconComponent, classes.errorTooltip, props.settings?.error, theme]);
+  }, [IconComponent, classes.errorTooltip, props.settings?.error, theme, isDragHandleIcon]);
+
+  const dragHandleIcon = useMemo(() => {
+    if (isDragHandleIcon && IconComponent) {
+      return (
+        <IconComponent
+          fontSize="small"
+          color="inherit"
+          style={{
+            marginRight: theme.spacing(0.5),
+            opacity: 0.8,
+          }}
+        />
+      );
+    }
+    return undefined;
+  }, [IconComponent, isDragHandleIcon, theme]);
 
   return (
     <>
@@ -365,6 +407,7 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
           onClick={toggleOpen}
           data-testid={`settings__nodeHeaderToggle__${props.path.join("-")}`}
         >
+          {dragHandleIcon}
           {hasProperties && <ExpansionArrow expanded={state.open} />}
           {iconItem}
           {state.editing ? (
@@ -386,6 +429,7 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
                       className={classes.actionButton}
                       title="Rename"
                       data-node-function="edit-label"
+                      data-testid="check-icon-button"
                       color="primary"
                       onClick={(event) => {
                         event.stopPropagation();
@@ -401,7 +445,7 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
           ) : (
             <Typography
               noWrap={true}
-              flex="auto"
+              flex="1 1 auto"
               variant="subtitle2"
               fontWeight={indent < 2 ? 600 : 400}
               color={visible ? "text.primary" : "text.disabled"}
@@ -485,6 +529,18 @@ function NodeEditorComponent(props: Readonly<NodeEditorProps>): React.JSX.Elemen
             field={{ ...getSelectVisibilityFilterField(t), value: state.visibilityFilter }}
             path={makeStablePath(props.path, "visibilityFilter")}
             actionHandler={selectVisibilityFilter}
+          />
+          <FieldEditor
+            key="textFilter"
+            field={{
+              input: "string",
+              label: t("filterListText"),
+              help: t("filterListTextHelp"),
+              placeholder: t("filterListTextPlaceholder"),
+              value: state.textFilter,
+            }}
+            path={makeStablePath(props.path, "textFilter")}
+            actionHandler={textFilterHandler}
           />
         </>
       )}

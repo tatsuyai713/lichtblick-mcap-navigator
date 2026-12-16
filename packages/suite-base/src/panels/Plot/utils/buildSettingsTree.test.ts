@@ -3,8 +3,11 @@
 import { TFunction } from "i18next";
 
 import { SettingsTreeNode, SettingsTreeNodeActionItem } from "@lichtblick/suite";
-import { DEFAULT_PLOT_PATH } from "@lichtblick/suite-base/panels/Plot/constants";
-import { PlotConfig } from "@lichtblick/suite-base/panels/Plot/utils/config";
+import {
+  DEFAULT_PLOT_PATH,
+  DEFAULT_SLIDING_WINDOW_SECONDS,
+} from "@lichtblick/suite-base/panels/Plot/constants";
+import { PlotConfig, PlotXAxisVal } from "@lichtblick/suite-base/panels/Plot/utils/config";
 import { PLOTABLE_ROS_TYPES } from "@lichtblick/suite-base/panels/shared/constants";
 import PlotBuilder from "@lichtblick/suite-base/testing/builders/PlotBuilder";
 import { lineColors } from "@lichtblick/suite-base/util/plotColors";
@@ -14,6 +17,7 @@ import { buildSettingsTree } from "./buildSettingsTree";
 
 describe("buildSettingsTree", () => {
   const t: TFunction<"plot"> = jest.fn((key) => key) as unknown as TFunction<"plot">;
+  const axisLabel = BasicBuilder.string();
 
   beforeEach(() => {});
 
@@ -27,7 +31,7 @@ describe("buildSettingsTree", () => {
       }),
       PlotBuilder.path(),
     ];
-    const config: PlotConfig = PlotBuilder.config({ paths });
+    const config: PlotConfig = PlotBuilder.config({ paths, timeWindowMode: "fixed" });
 
     const tree = buildSettingsTree(config, t);
 
@@ -118,10 +122,130 @@ describe("buildSettingsTree", () => {
       minXValue: 100,
       minYValue: 0,
       paths: [],
+      timeWindowMode: "fixed",
     });
 
     const tree = buildSettingsTree(config, t);
     expect(tree.xAxis?.fields?.maxXValue?.error).toBe("maxXError");
+  });
+
+  describe("time window", () => {
+    it.each<PlotXAxisVal>([
+      "index",
+      "custom",
+      "currentCustom",
+    ])("should only show min/max for a %s x-axis", (xAxisVal) => {
+      const config: PlotConfig = PlotBuilder.config({
+        xAxisVal,
+        timeWindowMode: "sliding",
+        paths: [],
+      });
+
+      const fields = buildSettingsTree(config, t).xAxis?.fields;
+
+      expect(fields?.timeWindowMode).toBeUndefined();
+      expect(fields?.minXValue?.value).toBe(config.minXValue);
+      expect(fields?.maxXValue?.value).toBe(config.maxXValue);
+      expect(fields?.followingViewWidth).toBeUndefined();
+      expect(fields?.playheadPosition).toBeUndefined();
+    });
+
+    it("should only show min/max in fixed mode", () => {
+      const config: PlotConfig = PlotBuilder.config({
+        xAxisVal: "timestamp",
+        timeWindowMode: "fixed",
+        paths: [],
+      });
+
+      const fields = buildSettingsTree(config, t).xAxis?.fields;
+
+      expect(fields?.timeWindowMode?.value).toBe("fixed");
+      expect(fields?.minXValue?.value).toBe(config.minXValue);
+      expect(fields?.maxXValue?.value).toBe(config.maxXValue);
+      expect(fields?.followingViewWidth).toBeUndefined();
+      expect(fields?.playheadPosition).toBeUndefined();
+    });
+
+    it("should only show the window size and playhead position in sliding mode", () => {
+      const config: PlotConfig = {
+        ...PlotBuilder.config({ xAxisVal: "timestamp", timeWindowMode: "sliding", paths: [] }),
+        followingViewWidth: undefined,
+      };
+
+      const fields = buildSettingsTree(config, t).xAxis?.fields;
+
+      expect(fields?.timeWindowMode?.value).toBe("sliding");
+      expect(fields?.minXValue).toBeUndefined();
+      expect(fields?.maxXValue).toBeUndefined();
+      expect(fields?.followingViewWidth).toEqual(
+        expect.objectContaining({
+          value: undefined,
+          placeholder: String(DEFAULT_SLIDING_WINDOW_SECONDS),
+        }),
+      );
+      expect(fields?.playheadPosition?.value).toBe("right");
+    });
+
+    it("should set an error when the window size is not greater than 0", () => {
+      const config: PlotConfig = PlotBuilder.config({
+        xAxisVal: "timestamp",
+        timeWindowMode: "sliding",
+        followingViewWidth: 0,
+        paths: [],
+      });
+
+      const tree = buildSettingsTree(config, t);
+
+      expect(tree.xAxis?.fields?.followingViewWidth?.error).toBe("windowSizeError");
+    });
+  });
+
+  it("should include xAxisLabel field with provided value", () => {
+    const config: PlotConfig = PlotBuilder.config({ xAxisLabel: axisLabel, paths: [] });
+
+    const tree = buildSettingsTree(config, t);
+
+    expect(tree.xAxis?.fields?.xAxisLabel).toEqual({
+      label: "axisLabel",
+      input: "string",
+      value: axisLabel,
+    });
+  });
+
+  it("should include xAxisLabel field with undefined value when not set", () => {
+    const config: PlotConfig = PlotBuilder.config({ xAxisLabel: undefined, paths: [] });
+
+    const tree = buildSettingsTree(config, t);
+
+    expect(tree.xAxis?.fields?.xAxisLabel).toEqual({
+      label: "axisLabel",
+      input: "string",
+      value: undefined,
+    });
+  });
+
+  it("should include yAxisLabel field with provided value", () => {
+    const config: PlotConfig = PlotBuilder.config({ yAxisLabel: axisLabel, paths: [] });
+
+    const tree = buildSettingsTree(config, t);
+
+    expect(tree.yAxis?.fields?.yAxisLabel).toEqual({
+      label: "axisLabel",
+      input: "string",
+      value: axisLabel,
+    });
+  });
+
+  it("should include yAxisLabel field with undefined value when not set", () => {
+    const config: PlotConfig = PlotBuilder.config({ yAxisLabel: undefined, paths: [] });
+
+    const tree = buildSettingsTree(config, t);
+
+    expect(tree.yAxis?.fields?.yAxisLabel).toEqual({
+      label: "axisLabel",
+      input: "string",
+      value: undefined,
+    });
   });
 
   describe("makeSeriesNode - reorderable and icon properties", () => {

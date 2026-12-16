@@ -53,7 +53,7 @@ export type PlotDataItem = {
  * @returns true if the series config is a reference line
  */
 export function isReferenceLinePlotPathType(path: Immutable<PlotPath>): boolean {
-  return !isNaN(Number.parseFloat(path.value));
+  return !Number.isNaN(Number.parseFloat(path.value));
 }
 
 /**
@@ -77,6 +77,10 @@ type DeprecatedPlotConfig = {
 
 export type PlotLegendDisplay = "floating" | "top" | "left" | "none";
 
+export type PlotTimeWindowMode = "fixed" | "sliding";
+
+export type PlotPlayheadPosition = "center" | "right";
+
 export type PlotConfig = DeprecatedPlotConfig & {
   paths: PlotPath[];
   minXValue?: number;
@@ -91,7 +95,11 @@ export type PlotConfig = DeprecatedPlotConfig & {
   isSynced: boolean;
   xAxisVal: PlotXAxisVal;
   xAxisPath?: BasePlotPath;
+  xAxisLabel?: string;
+  yAxisLabel?: string;
+  timeWindowMode: PlotTimeWindowMode;
   followingViewWidth?: number;
+  playheadPosition?: PlotPlayheadPosition;
   sidebarDimension: number;
   [PANEL_TITLE_CONFIG_KEY]?: string;
 };

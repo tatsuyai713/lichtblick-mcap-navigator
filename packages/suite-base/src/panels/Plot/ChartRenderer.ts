@@ -31,6 +31,7 @@ import {
   MutableContext,
   Scale,
   UpdateAction,
+  YScale,
   ZoomableChart,
 } from "./types";
 
@@ -38,6 +39,7 @@ export class ChartRenderer {
   #chartInstance: ChartType;
   #fakeNodeEvents = new EventEmitter();
   #fakeDocumentEvents = new EventEmitter();
+  readonly #titleColor: string;
 
   public constructor(args: ChartRendererProps) {
     const fakeNode = {
@@ -49,10 +51,13 @@ export class ChartRenderer {
       },
     };
 
+    this.#titleColor = args.titleColor;
+
     const chartOptions = getChartOptions({
       devicePixelRatio: args.devicePixelRatio,
       gridColor: args.gridColor,
       tickColor: args.tickColor,
+      titleColor: args.titleColor,
     });
 
     const origZoomStart = ZoomPlugin.start?.bind(ZoomPlugin);
@@ -124,6 +129,28 @@ export class ChartRenderer {
       const ticksOptions = this.#chartInstance.options.scales?.x?.ticks;
       if (ticksOptions) {
         ticksOptions.display = action.showXAxisLabels;
+      }
+    }
+
+    if (action.yAxisLabel != undefined) {
+      const yScale = this.#chartInstance.options.scales?.y;
+      if (yScale) {
+        yScale.title = {
+          display: action.yAxisLabel.length > 0,
+          text: action.yAxisLabel,
+          color: this.#titleColor,
+        };
+      }
+    }
+
+    if (action.xAxisLabel != undefined) {
+      const xScale = this.#chartInstance.options.scales?.x;
+      if (xScale) {
+        xScale.title = {
+          display: action.xAxisLabel.length > 0,
+          text: action.xAxisLabel,
+          color: this.#titleColor,
+        };
       }
     }
 
@@ -225,7 +252,7 @@ export class ChartRenderer {
     return out;
   }
 
-  public updateDatasets(datasets: Dataset[]): Scale | undefined {
+  public updateDatasets(datasets: Dataset[]): { x?: Scale; y?: YScale } {
     this.#chartInstance.data.datasets = datasets;
 
     // While the chartjs API doesn't indicate update should be called after resize, in practice
@@ -234,7 +261,7 @@ export class ChartRenderer {
     // NOTE: "none" disables animations - this is important for chart performance because we update
     // the entire data set which does not preserve history for the chart animations
     this.#chartInstance.update("none");
-    return this.#getXScale();
+    return { x: this.#getXScale(), y: this.#getYScale() };
   }
 
   #getXScale(): Scale | undefined {
@@ -248,6 +275,20 @@ export class ChartRenderer {
       max: xScale.max,
       left: xScale.left,
       right: xScale.right,
+    };
+  }
+
+  #getYScale(): YScale | undefined {
+    const yScale = this.#chartInstance.scales.y;
+    if (!yScale) {
+      return undefined;
+    }
+
+    return {
+      min: yScale.min,
+      max: yScale.max,
+      top: yScale.top,
+      bottom: yScale.bottom,
     };
   }
 

@@ -7,16 +7,19 @@
 
 import * as _ from "lodash-es";
 
-import { Time, fromRFC3339String, toRFC3339String } from "@lichtblick/rostime";
+import { Time, toRFC3339String } from "@lichtblick/rostime";
 import { LayoutID } from "@lichtblick/suite-base/context/CurrentLayoutContext";
+import { parseTimeUrlString } from "@lichtblick/suite-base/util/time";
 
 import { keyMap } from "./constants";
 
 export type AppURLState = {
   ds?: string;
+  layoutUrl?: string;
   dsParams?: Record<string, string>;
   dsParamsArray?: Record<string, string[]>;
   layoutId?: LayoutID;
+  mcapBundleId?: string;
   time?: Time;
 };
 
@@ -43,6 +46,14 @@ export function updateAppURLState(url: URL, urlState: AppURLState): URL {
       newURL.searchParams.set("ds", urlState.ds);
     } else {
       newURL.searchParams.delete("ds");
+    }
+  }
+
+  if ("layoutUrl" in urlState) {
+    if (urlState.layoutUrl) {
+      newURL.searchParams.set("layoutUrl", urlState.layoutUrl);
+    } else {
+      newURL.searchParams.delete("layoutUrl");
     }
   }
 
@@ -77,8 +88,10 @@ export function updateAppURLState(url: URL, urlState: AppURLState): URL {
  */
 export function parseAppURLState(url: URL): AppURLState | undefined {
   const ds = url.searchParams.get("ds") ?? undefined;
+  const layoutUrl = url.searchParams.get("layoutUrl");
+  const mcapBundleId = url.searchParams.get("mcap-bundle") ?? undefined;
   const timeString = url.searchParams.get("time");
-  const time = timeString == undefined ? undefined : fromRFC3339String(timeString);
+  const time = parseTimeUrlString(timeString ?? undefined);
   const dsParams: Record<string, string> = {};
   url.searchParams.forEach((v, k) => {
     if (k && v && k.startsWith("ds.")) {
@@ -97,6 +110,8 @@ export function parseAppURLState(url: URL): AppURLState | undefined {
     {
       time,
       ds,
+      layoutUrl,
+      mcapBundleId,
       dsParams: _.isEmpty(dsParams) ? undefined : dsParams,
     },
     _.isEmpty,

@@ -17,6 +17,7 @@ import { fromSec, toSec } from "@lichtblick/rostime";
 import {
   AppSettingValue,
   ExtensionPanelRegistration,
+  Immutable,
   PanelExtensionContext,
   ParameterValue,
   RenderState,
@@ -31,8 +32,15 @@ import {
   useMessagePipeline,
   useMessagePipelineGetter,
 } from "@lichtblick/suite-base/components/MessagePipeline";
+import { usePanelSubscriberTelemetry } from "@lichtblick/suite-base/components/MessagePipeline/pipelineTelemetry";
+import { getTopicToSchemaNameMap } from "@lichtblick/suite-base/components/MessagePipeline/selectors";
 import { usePanelContext } from "@lichtblick/suite-base/components/PanelContext";
+import {
+  collateTopicSchemaConversions,
+  ConverterKey,
+} from "@lichtblick/suite-base/components/PanelExtensionAdapter/messageProcessing";
 import PanelToolbar from "@lichtblick/suite-base/components/PanelToolbar";
+import { useAlertsActions } from "@lichtblick/suite-base/context/AlertsContext";
 import { useAppConfiguration } from "@lichtblick/suite-base/context/AppConfigurationContext";
 import {
   ExtensionCatalog,
@@ -48,8 +56,9 @@ import useGlobalVariables from "@lichtblick/suite-base/hooks/useGlobalVariables"
 import { PLAYER_CAPABILITIES } from "@lichtblick/suite-base/players/constants";
 import {
   AdvertiseOptions,
+  InternalSubscribePayload,
+  PlayerAlert,
   PlayerPresence,
-  SubscribePayload,
 } from "@lichtblick/suite-base/players/types";
 import {
   useDefaultPanelTitle,
@@ -58,14 +67,47 @@ import {
 import { PanelConfig, SaveConfig } from "@lichtblick/suite-base/types/panels";
 import { assertNever } from "@lichtblick/suite-base/util/assertNever";
 import { maybeCast } from "@lichtblick/suite-base/util/maybeCast";
+import { getTelemetry } from "@lichtblick/suite-base/util/telemetry";
 
 import { PanelConfigVersionError } from "./PanelConfigVersionError";
-import { createMessageRangeIterator } from "./messageRangeIterator";
+import {
+  buildPanelTelemetryLabels,
+  createPanelFrameTelemetryState,
+  recordFirstRender,
+  recordFrameRendering,
+  recordFrameSkipped,
+  recordRenderDone,
+  resetPanelFrameTelemetryState,
+} from "./panelTelemetry";
 import { RenderStateConfig, initRenderStateBuilder } from "./renderState";
-import { BuiltinPanelExtensionContext } from "./types";
+import { BuiltinPanelExtensionContext, MessageConverterAlertHandler } from "./types";
 import { useSharedPanelState } from "./useSharedPanelState";
+import { useSubscribeMessageRange } from "./useSubscribeMessageRange";
 
 const log = Logger.getLogger(__filename);
+
+/**
+ * Find the converter (if any) that would be used for a given convertTo subscription.
+ * Extracted to module level to avoid deeply nested function declarations (SonarCloud S2004).
+ */
+function getConverterForSubscription(
+  sub: Subscription,
+  topicToSchemaNameMap: Map<string, string | undefined>,
+  topicSchemaConverters: Map<ConverterKey, { toSchemaName: string }[]>,
+): { toSchemaName: string; supportsLatestPerRenderTick?: boolean } | undefined {
+  if (!sub.convertTo) {
+    return undefined;
+  }
+
+  const topicSchemaName = topicToSchemaNameMap.get(sub.topic);
+  if (topicSchemaName && topicSchemaName === sub.convertTo) {
+    return undefined;
+  }
+
+  const key = `${sub.topic}\n${String(topicSchemaName ?? "<no-schema>")}` as ConverterKey;
+  const convertersForTopic = topicSchemaConverters.get(key) ?? [];
+  return convertersForTopic.find((conv) => conv.toSchemaName === sub.convertTo);
+}
 
 type VersionedPanelConfig = Record<string, unknown> & { [VERSION_CONFIG_KEY]: number };
 
@@ -132,16 +174,39 @@ function PanelExtensionAdapter(
     getMetadata,
     sortedTopics,
     sortedServices,
-    getBatchIterator,
   } = messagePipelineContext;
 
   const { capabilities, profile: dataSourceProfile, presence: playerPresence } = playerState;
 
-  const { openSiblingPanel, setMessagePathDropConfig, type: panelName } = usePanelContext();
+  const {
+    openSiblingPanel,
+    setMessagePathDropConfig,
+    type: panelName,
+    id: layoutPanelId,
+  } = usePanelContext();
 
+  // Telemetry labels identify the panel by its layout id (e.g. `Plot!3x9a`), not by the internal
+  // subscriber uuid below. Memoized so no allocation happens per frame. Undefined outside a layout.
+  const telemetryLabels = useMemo(
+    () => buildPanelTelemetryLabels(layoutPanelId, panelName),
+    [layoutPanelId, panelName],
+  );
+  // Set on the first `done()` of this adapter mount (drives the `panel.firstRender` event).
+  const firstRenderDoneRef = useRef(false);
+  // Frames already accounted as rendered or skipped, and `allFrames` entries already counted.
+  const [frameTelemetryState] = useState(createPanelFrameTelemetryState);
+  // Bumped on each panel (re-)initialisation. A `done()` from a render started under an older
+  // generation is stale: its telemetry is ignored.
+  const renderGenerationRef = useRef(0);
+
+  // Internal subscriber id for the MessagePipeline (not the layout panel id).
   const [panelId] = useState(() => uuid());
+  // The pipeline attributes the messages bucketed for this subscriber to the panel
+  // (`panel.messages.delivered`), like for built-in panels.
+  usePanelSubscriberTelemetry(panelId);
   const isMounted = useSynchronousMountedState();
   const [error, setError] = useState<Error | undefined>();
+  const [forceConversion, setForceConversion] = useState(new Set<string>());
   const [watchedFields, setWatchedFields] = useState(new Set<keyof RenderState>());
   const messageConverters = useExtensionCatalog(selectInstalledMessageConverters);
 
@@ -155,6 +220,11 @@ function PanelExtensionAdapter(
 
   const [slowRender, setSlowRender] = useState(false);
   const [, setDefaultPanelTitle] = useDefaultPanelTitle();
+  const { setAlert, clearSessionAlert: clearAlert } = useAlertsActions();
+
+  // Tracks the ids of alerts this panel has set (via unstable_setAlert) so they can be cleared
+  // when the panel unmounts. Alerts are namespaced by panelId to avoid collisions across panels.
+  const panelAlertIdsRef = useRef(new Set<string>());
 
   const { globalVariables, setGlobalVariables } = useGlobalVariables();
 
@@ -187,6 +257,18 @@ function PanelExtensionAdapter(
   const [buildRenderState, setBuildRenderState] = useState(() => initRenderStateBuilder());
 
   const [sharedPanelState, setSharedPanelState] = useSharedPanelState();
+  const emitMessageConverterAlert = useMemo<MessageConverterAlertHandler>(
+    () => (converter, alert, alertId) => {
+      const converterTag = `message-converter:${converter.extensionId ?? "unknown"}:${
+        converter.fromSchemaName
+      }->${converter.toSchemaName}`;
+      const tag = alertId ? `${converterTag}:${alertId}` : converterTag;
+      setAlert(tag, alert);
+    },
+    [setAlert],
+  );
+
+  const subscribeMessageRange = useSubscribeMessageRange(emitMessageConverterAlert);
 
   // Register handlers to update the app settings we subscribe to
   useEffect(() => {
@@ -245,6 +327,7 @@ function PanelExtensionAdapter(
       appSettings,
       colorScheme,
       currentFrame: messageEvents,
+      emitAlert: emitMessageConverterAlert,
       globalVariables,
       hoverValue,
       messageConverters,
@@ -254,6 +337,7 @@ function PanelExtensionAdapter(
       sortedServices,
       subscriptions: localSubscriptions,
       watchedFields,
+      forceConversion,
       config: initialState.current,
     });
 
@@ -261,13 +345,36 @@ function PanelExtensionAdapter(
       return;
     }
 
+    const telemetry = getTelemetry();
+    // No labels: panel rendered outside a layout (FALLBACK_PANEL_ID), no panel telemetry.
+    const telemetryEnabled = telemetryLabels != undefined && telemetry.isEnabled();
+
     if (renderingRef.current) {
       setSlowRender(true);
+      if (telemetryEnabled) {
+        recordFrameSkipped(telemetry, frameTelemetryState, messageEvents, telemetryLabels);
+      }
       return;
     }
 
+    // Clear any conversions that were forced.
+    forceConversion.clear();
+
     setSlowRender(false);
     const resumeFrame = pauseFrame(panelId);
+
+    if (telemetryEnabled) {
+      recordFrameRendering(
+        telemetry,
+        frameTelemetryState,
+        messageEvents,
+        renderState.allFrames,
+        watchedFields,
+        telemetryLabels,
+      );
+    }
+    const renderStartMs = telemetryEnabled ? performance.now() : 0;
+    const renderGeneration = renderGenerationRef.current;
 
     // tell the panel to render and lockout future renders until rendering is complete
     renderingRef.current = true;
@@ -283,6 +390,15 @@ function PanelExtensionAdapter(
         doneCalled = true;
         resumeFrame();
         renderingRef.current = false;
+
+        // Telemetry only: ignore a late done() from a render started before the last re-init.
+        if (telemetryEnabled && renderGeneration === renderGenerationRef.current) {
+          recordRenderDone(telemetry, performance.now() - renderStartMs, telemetryLabels);
+          if (!firstRenderDoneRef.current) {
+            firstRenderDoneRef.current = true;
+            recordFirstRender(telemetry, telemetryLabels);
+          }
+        }
       });
     } catch (e: unknown) {
       const err = e as Error;
@@ -292,6 +408,7 @@ function PanelExtensionAdapter(
     appSettings,
     buildRenderState,
     colorScheme,
+    emitMessageConverterAlert,
     globalVariables,
     hoverValue,
     localSubscriptions,
@@ -306,6 +423,9 @@ function PanelExtensionAdapter(
     sortedServices,
     watchedFields,
     initialState,
+    forceConversion,
+    telemetryLabels,
+    frameTelemetryState,
   ]);
 
   const updatePanelSettingsTree = usePanelSettingsTreeUpdate();
@@ -313,6 +433,8 @@ function PanelExtensionAdapter(
   const extensionsSettings = useExtensionCatalog(getExtensionPanelSettings);
 
   type PartialPanelExtensionContext = Omit<BuiltinPanelExtensionContext, "panelElement">;
+
+  const messagePipelineState = useMessagePipelineGetter();
 
   const partialExtensionContext = useMemo<PartialPanelExtensionContext>(() => {
     const layout: PanelExtensionContext["layout"] = {
@@ -346,8 +468,19 @@ function PanelExtensionAdapter(
       saveConfig(
         produce<{ topics: Record<string, unknown> }>((draft) => {
           const [category, topicName] = path;
+
           if (category === "topics" && topicName != undefined) {
-            extensionsSettings[panelName]?.[topicName]?.handler(action, draft.topics[topicName]);
+            const topicToSchemaNameMap = getTopicToSchemaNameMap(messagePipelineState());
+            const schemaName = topicToSchemaNameMap[topicName];
+
+            if (schemaName == undefined) {
+              return;
+            }
+
+            extensionsSettings[panelName]?.[schemaName]?.handler(action, draft.topics[topicName]);
+            setForceConversion((_old) => {
+              return new Set([topicName]);
+            });
           }
         }),
       );
@@ -439,19 +572,6 @@ function PanelExtensionAdapter(
         if (!isMounted()) {
           return;
         }
-        const subscribePayloads = topics.map((item): SubscribePayload => {
-          if (typeof item === "string") {
-            // For backwards compatability with the topic-string-array api `subscribe(["/topic"])`
-            // results in a topic subscription with full preloading
-            return { topic: item, preloadType: "full" };
-          }
-
-          return {
-            topic: item.topic,
-            preloadType: item.preload === true ? "full" : "partial",
-          };
-        });
-
         // ExtensionPanel-Facing subscription type
         const localSubs = topics.map((item): Subscription => {
           if (typeof item === "string") {
@@ -459,6 +579,54 @@ function PanelExtensionAdapter(
           }
 
           return item;
+        });
+
+        // Resolve topic -> schemaName for converter lookup. If we don't know the schema yet,
+        // we default to no sampling (safe "needs all" behavior).
+        const topicToSchemaNameMap = new Map(
+          sortedTopics.map((topic) => [topic.name, topic.schemaName]),
+        );
+
+        // Use the same conversion resolution as renderState to identify converters that apply.
+        const { topicSchemaConverters } = collateTopicSchemaConversions(
+          localSubs,
+          sortedTopics,
+          messageConverters,
+        );
+
+        const subscribePayloads = localSubs.map((item): InternalSubscribePayload => {
+          const preloadType = item.preload === true ? "full" : "partial";
+
+          // Preload requires full message history, so sampling is never allowed here.
+          // Also, if the panel didn't request sampling, default to "needs all".
+          if (item.preload === true || item.sampling?.mode !== "latest-per-render-tick") {
+            return { topic: item.topic, preloadType };
+          }
+
+          // Sampling is only allowed if the converter explicitly declares it supports
+          // latest-per-render-tick sampling.
+          // Native/direct paths are denied by default.
+          // If allowed, we set both the sampling request and the internal authorization bit.
+          // MessagePipeline merge logic strips sampling requests unless authorization is present.
+          const converter = getConverterForSubscription(
+            item,
+            topicToSchemaNameMap,
+            topicSchemaConverters,
+          );
+          const topicSchemaName = topicToSchemaNameMap.get(item.topic);
+          const isNativePath =
+            item.convertTo == undefined ||
+            (topicSchemaName != undefined && topicSchemaName === item.convertTo);
+          const samplingAllowed = isNativePath
+            ? false
+            : converter?.supportsLatestPerRenderTick === true;
+
+          return {
+            topic: item.topic,
+            preloadType,
+            samplingRequest: samplingAllowed ? item.sampling : undefined,
+            samplingAuthorized: samplingAllowed ? true : undefined,
+          };
         });
 
         setLocalSubscriptions(localSubs);
@@ -558,6 +726,20 @@ function PanelExtensionAdapter(
         setDefaultPanelTitle(title);
       },
 
+      unstable_setAlert: (alertId: string, alert: Immutable<PlayerAlert> | undefined) => {
+        if (!isMounted()) {
+          return;
+        }
+        const tag = `panel-alert:${panelId}:${alertId}`;
+        if (alert == undefined) {
+          panelAlertIdsRef.current.delete(alertId);
+          clearAlert(tag);
+        } else {
+          panelAlertIdsRef.current.add(alertId);
+          setAlert(tag, alert);
+        }
+      },
+
       /**
        * EXPERIMENTAL: Subscribe to message ranges for efficient batch processing.
        *
@@ -572,35 +754,52 @@ function PanelExtensionAdapter(
        * - Error handling is still being refined
        * - API surface may change based on testing feedback
        */
-      unstable_subscribeMessageRange({ topic, convertTo, onNewRangeIterator }) {
+      unstable_subscribeMessageRange(args) {
         if (!isMounted()) {
           return () => {};
         }
+        return subscribeMessageRange(args);
+      },
 
-        const rawBatchIterator = getBatchIterator(topic);
-        if (!rawBatchIterator) {
-          // If no batch iterator is available, just return an empty cleanup function
-          return () => {};
+      async getMessageAtTime(topic: string, time: Time) {
+        if (!isMounted()) {
+          return undefined;
         }
-
-        const { iterable: messageEventIterable, cancel } = createMessageRangeIterator({
-          topic,
-          convertTo,
-          rawBatchIterator,
-          sortedTopics,
-          messageConverters: messageConverters ?? [],
-        });
-
-        // Call the callback with the processed iterable
-        onNewRangeIterator(messageEventIterable).catch((err: unknown) => {
-          log.error("Error in onNewRangeIterator callback:", err);
-        });
-
-        return cancel;
+        return await getMessagePipelineContext().getMessageAtTime(topic, time);
       },
 
       unstable_setMessagePathDropConfig(dropConfig) {
         setMessagePathDropConfig(dropConfig);
+      },
+
+      getTopicSchema(topic: string) {
+        if (!isMounted()) {
+          return;
+        }
+
+        const ctx = getMessagePipelineContext();
+        const datatypes = ctx.playerState.activeData?.datatypes;
+        if (datatypes == undefined) {
+          return;
+        }
+        const schemaMap = getTopicToSchemaNameMap(ctx);
+        const schemaName = schemaMap[topic];
+        if (schemaName == undefined) {
+          return;
+        }
+        return datatypes.get(schemaName);
+      },
+
+      getSchema(schemaName: string) {
+        if (!isMounted()) {
+          return;
+        }
+        const ctx = getMessagePipelineContext();
+        const datatypes = ctx.playerState.activeData?.datatypes;
+        if (datatypes == undefined) {
+          return;
+        }
+        return datatypes.get(schemaName);
       },
     };
     // Disable this rule because the metadata function. If used, it will break.
@@ -625,6 +824,9 @@ function PanelExtensionAdapter(
     updatePanelSettingsTree,
     setDefaultPanelTitle,
     setMessagePathDropConfig,
+    subscribeMessageRange,
+    setAlert,
+    clearAlert,
   ]);
 
   const panelContainerRef = useRef<HTMLDivElement>(ReactNull);
@@ -665,6 +867,10 @@ function PanelExtensionAdapter(
     // Reset local state when the panel element is mounted or changes
     setRenderFn(undefined);
     renderingRef.current = false;
+    // The fresh render state builder re-delivers the current frame, so count it again.
+    resetPanelFrameTelemetryState(frameTelemetryState);
+    // Renders started before this point belong to the previous panel instance.
+    renderGenerationRef.current++;
     setSlowRender(false);
 
     setBuildRenderState(() => initRenderStateBuilder());
@@ -703,13 +909,26 @@ function PanelExtensionAdapter(
     getMessagePipelineContext,
     configTooNew,
     playerIsInitializing,
+    clearAlert,
+    frameTelemetryState,
   ]);
+
+  // Clear this panel's alerts on unmount.
+  useEffect(() => {
+    const panelAlertIds = panelAlertIdsRef.current;
+    return () => {
+      for (const alertId of panelAlertIds) {
+        clearAlert(`panel-alert:${panelId}:${alertId}`);
+      }
+      panelAlertIds.clear();
+    };
+  }, [panelId, clearAlert]);
 
   const style: CSSProperties = {};
   if (slowRender) {
-    style.borderColor = "orange";
-    style.borderWidth = "1px";
-    style.borderStyle = "solid";
+    // Use an inset box-shadow rather than a border so the indicator doesn't shrink the content box.
+    // A border would change this element's content size, triggering a panel ResizeObserver/relayout
+    style.boxShadow = "inset 0 0 0 1px orange";
   }
 
   if (error) {

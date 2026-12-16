@@ -5,7 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
-import { Ruler20Filled, Ruler20Regular } from "@fluentui/react-icons";
+import { PointScan20Regular, PointScan20Filled } from "@fluentui/react-icons";
 import {
   Button,
   IconButton,
@@ -17,7 +17,7 @@ import {
   Tooltip,
   useTheme,
 } from "@mui/material";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useLongPress } from "react-use";
 import tc from "tinycolor2";
@@ -36,6 +36,8 @@ import { HUD } from "@lichtblick/suite-base/panels/ThreeDeeRender/HUD";
 import { customTypography } from "@lichtblick/theme";
 
 import { InteractionContextMenu, Interactions, SelectionObject, TabType } from "./Interactions";
+import { HoverTooltip } from "./Interactions/HoverTooltip";
+import type { HoverEntityInfo } from "./Interactions/types";
 import type { PickedRenderable } from "./Picker";
 import { Renderable } from "./Renderable";
 import { useRenderer, useRendererEvent } from "./RendererContext";
@@ -66,7 +68,7 @@ const useStyles = makeStyles()((theme) => ({
     pointerEvents: "auto",
     aspectRatio: "1/1",
   },
-  rulerIcon: {
+  pointScanIcon: {
     transform: "rotate(45deg)",
     display: "flex",
     justifyContent: "center",
@@ -115,9 +117,54 @@ type Props = {
 };
 
 /**
- * Provides DOM overlay elements on top of the 3D scene (e.g. stats, debug GUI).
+ * Extracts metadata key-value pairs from a renderable's details object for hover tooltip display.
  */
-export function RendererOverlay(props: Props): React.JSX.Element {
+function extractHoverMetadata(
+  details: Record<string, unknown> | undefined,
+): { key: string; value: string }[] {
+  if (details == undefined) {
+    return [];
+  }
+
+  const metadata: { key: string; value: string }[] = [];
+  const entityMeta = details.metadata;
+  if (Array.isArray(entityMeta)) {
+    for (const metadataEntry of entityMeta) {
+      if (
+        metadataEntry != undefined &&
+        typeof metadataEntry === "object" &&
+        "key" in metadataEntry &&
+        "value" in metadataEntry
+      ) {
+        metadata.push({
+          key: String((metadataEntry as { key: unknown }).key),
+          value: String((metadataEntry as { value: unknown }).value),
+        });
+      }
+    }
+  }
+  // Then add any remaining top-level primitive fields (id, frame_id, etc.)
+  for (const [fieldName, fieldValue] of Object.entries(details)) {
+    if (
+      fieldName !== "metadata" &&
+      fieldValue != undefined &&
+      (typeof fieldValue === "string" ||
+        typeof fieldValue === "number" ||
+        typeof fieldValue === "boolean")
+    ) {
+      metadata.push({ key: fieldName, value: String(fieldValue) });
+    }
+  }
+  return metadata;
+}
+
+/**
+ * Provides DOM overlay elements on top of the 3D scene (e.g. stats, debug GUI).
+ * Memoized because the parent panel re-renders on every frame.
+ */
+export const RendererOverlay = memo(function RendererOverlayComponent(
+  props: Readonly<Props>,
+): React.JSX.Element {
   const { t } = useTranslation("threeDee");
   const { classes } = useStyles();
   const [clickedPosition, setClickedPosition] = useState<{ clientX: number; clientY: number }>({
@@ -129,7 +176,24 @@ export function RendererOverlay(props: Props): React.JSX.Element {
     undefined,
   );
   const [interactionsTabType, setInteractionsTabType] = useState<TabType | undefined>(undefined);
+  const [hoveredEntities, setHoveredEntities] = useState<HoverEntityInfo[]>([]);
+  const [hoverPosition, setHoverPosition] = useState<{ clientX: number; clientY: number }>({
+    clientX: 0,
+    clientY: 0,
+  });
   const renderer = useRenderer();
+
+  const getHoverEntityId = useCallback((pickedRenderable: PickedRenderable): string => {
+    const entityId = (pickedRenderable.renderable.userData as { entityId?: string }).entityId;
+    if (entityId != undefined) {
+      return entityId;
+    }
+    const name = pickedRenderable.renderable.name;
+    if (name.length === 0) {
+      return `object-${pickedRenderable.instanceIndex ?? 0}`;
+    }
+    return name;
+  }, []);
 
   // Toggle object selection mode on/off in the renderer
   useEffect(() => {
@@ -138,12 +202,72 @@ export function RendererOverlay(props: Props): React.JSX.Element {
     }
   }, [interactionsTabType, renderer]);
 
-  useRendererEvent("renderablesClicked", (selections, cursorCoords) => {
-    const rect = props.canvas!.getBoundingClientRect();
-    setClickedPosition({ clientX: rect.left + cursorCoords.x, clientY: rect.top + cursorCoords.y });
-    setSelectedRenderables(selections);
-    setSelectedRenderable(selections.length === 1 ? selections[0] : undefined);
-  });
+  useRendererEvent(
+    "renderablesClicked",
+    useCallback(
+      (selections, cursorCoords) => {
+        const rect = props.canvas?.getBoundingClientRect();
+        if (rect) {
+          setClickedPosition({
+            clientX: rect.left + cursorCoords.x,
+            clientY: rect.top + cursorCoords.y,
+          });
+        }
+        setSelectedRenderables(selections);
+        setSelectedRenderable(selections.length === 1 ? selections[0] : undefined);
+      },
+      [props.canvas],
+    ),
+  );
+
+  // Track mouse position at full framerate for smooth tooltip following.
+  useRendererEvent(
+    "hoverMoved",
+    useCallback(
+      (cursorCoords) => {
+        const rect = props.canvas?.getBoundingClientRect();
+        if (rect) {
+          setHoverPosition({
+            clientX: rect.left + cursorCoords.x,
+            clientY: rect.top + cursorCoords.y,
+          });
+        }
+      },
+      [props.canvas],
+    ),
+  );
+
+  useRendererEvent(
+    "renderableHovered",
+    useCallback(
+      (selections) => {
+        const infos: HoverEntityInfo[] = [];
+        for (const pickedRenderable of selections) {
+          const topic = pickedRenderable.renderable.topic;
+          const details: Record<string, unknown> | undefined =
+            pickedRenderable.instanceIndex == undefined
+              ? pickedRenderable.renderable.details()
+              : pickedRenderable.renderable.instanceDetails(pickedRenderable.instanceIndex);
+
+          const metadata = extractHoverMetadata(details);
+
+          // Avoid showing tooltips for non-user-facing objects when hovering empty space.
+          // If a renderable has no associated topic and no metadata, it doesn't provide useful info.
+          if (topic == undefined && metadata.length === 0) {
+            continue;
+          }
+
+          infos.push({
+            topic,
+            entityId: getHoverEntityId(pickedRenderable),
+            metadata,
+          });
+        }
+        setHoveredEntities(infos);
+      },
+      [getHoverEntityId],
+    ),
+  );
 
   const [showResetViewButton, setShowResetViewButton] = useState(renderer?.canResetView() ?? false);
   useRendererEvent(
@@ -214,7 +338,7 @@ export function RendererOverlay(props: Props): React.JSX.Element {
     renderer?.setSelectedRenderable(selectedRenderable);
   }, [renderer, selectedRenderable]);
 
-  const publickClickButtonRef = useRef<HTMLButtonElement>(ReactNull);
+  const publishClickButtonRef = useRef<HTMLButtonElement>(ReactNull);
   const [publishMenuExpanded, setPublishMenuExpanded] = useState(false);
   const selectedPublishClickIcon = PublishClickIcons[props.publishClickType];
 
@@ -225,9 +349,21 @@ export function RendererOverlay(props: Props): React.JSX.Element {
 
   const theme = useTheme();
 
+  const [hasFixedFrame, setHasFixedFrame] = useState(renderer?.fixedFrameId != undefined);
+  const [fixedFrameRenderer, setFixedFrameRenderer] = useState(renderer);
+  if (fixedFrameRenderer !== renderer) {
+    setFixedFrameRenderer(renderer);
+    setHasFixedFrame(renderer?.fixedFrameId != undefined);
+  }
+  useRendererEvent(
+    "startFrame",
+    useCallback((_currentTime, frameRenderer) => {
+      setHasFixedFrame(frameRenderer.fixedFrameId != undefined);
+    }, []),
+  );
+
   // Publish control is only available if the canPublish prop is true and we have a fixed frame in the renderer
-  const showPublishControl =
-    props.interfaceMode === "3d" && props.canPublish && renderer?.fixedFrameId != undefined;
+  const showPublishControl = props.interfaceMode === "3d" && props.canPublish && hasFixedFrame;
   const publishControls = showPublishControl && (
     <>
       <Tooltip
@@ -239,7 +375,7 @@ export function RendererOverlay(props: Props): React.JSX.Element {
           className={classes.iconButton}
           size="small"
           color={props.publishActive ? "info" : "inherit"}
-          ref={publickClickButtonRef}
+          ref={publishClickButtonRef}
           onClick={props.onClickPublish}
           data-testid="publish-button"
         >
@@ -260,7 +396,7 @@ export function RendererOverlay(props: Props): React.JSX.Element {
       </Tooltip>
       <Menu
         id="publish-menu"
-        anchorEl={publickClickButtonRef.current}
+        anchorEl={publishClickButtonRef.current}
         anchorOrigin={{ vertical: "top", horizontal: "left" }}
         transformOrigin={{ vertical: "top", horizontal: "right" }}
         open={publishMenuExpanded}
@@ -370,8 +506,8 @@ export function RendererOverlay(props: Props): React.JSX.Element {
                 color={props.measureActive ? "info" : "inherit"}
                 onClick={props.onClickMeasure}
               >
-                <div className={classes.rulerIcon}>
-                  {props.measureActive ? <Ruler20Filled /> : <Ruler20Regular />}
+                <div className={classes.pointScanIcon}>
+                  {props.measureActive ? <PointScan20Filled /> : <PointScan20Regular />}
                 </div>
               </IconButton>
             </Tooltip>
@@ -400,8 +536,9 @@ export function RendererOverlay(props: Props): React.JSX.Element {
         />
       )}
       <HUD renderer={renderer} />
+      <HoverTooltip entities={hoveredEntities} position={hoverPosition} canvas={props.canvas} />
       {stats}
       {resetViewButton}
     </>
   );
-}
+});

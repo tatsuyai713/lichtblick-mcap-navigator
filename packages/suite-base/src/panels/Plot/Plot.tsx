@@ -7,7 +7,7 @@
 
 import { Button, Tooltip, Fade, useTheme } from "@mui/material";
 import * as _ from "lodash-es";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { v4 as uuidv4 } from "uuid";
 
@@ -19,16 +19,20 @@ import {
 } from "@lichtblick/suite-base/components/MessagePipeline";
 import { usePanelContext } from "@lichtblick/suite-base/components/PanelContext";
 import { PanelContextMenu } from "@lichtblick/suite-base/components/PanelContextMenu";
-import PanelToolbar from "@lichtblick/suite-base/components/PanelToolbar";
+import { useSubscribeMessageRange } from "@lichtblick/suite-base/components/PanelExtensionAdapter";
 import { PANEL_TOOLBAR_MIN_HEIGHT } from "@lichtblick/suite-base/components/PanelToolbar/constants";
 import Stack from "@lichtblick/suite-base/components/Stack";
 import TimeBasedChartTooltipContent from "@lichtblick/suite-base/components/TimeBasedChart/TimeBasedChartTooltipContent";
 import useGlobalVariables from "@lichtblick/suite-base/hooks/useGlobalVariables";
+import { DeltaMarkerBars } from "@lichtblick/suite-base/panels/Plot/DeltaMarkerBars";
 import { VerticalBars } from "@lichtblick/suite-base/panels/Plot/VerticalBars";
-import { DEFAULT_SIDEBAR_DIMENSION } from "@lichtblick/suite-base/panels/Plot/constants";
+import useDeltaMeasureMode from "@lichtblick/suite-base/panels/Plot/hooks/useDeltaMeasureMode";
 import usePanning from "@lichtblick/suite-base/panels/Plot/hooks/usePanning";
 import usePlotInteractionHandlers from "@lichtblick/suite-base/panels/Plot/hooks/usePlotInteractionHandlers";
 import { PlotProps, TooltipStateSetter } from "@lichtblick/suite-base/panels/Plot/types";
+import { MeasureModeToolbarButton } from "@lichtblick/suite-base/panels/shared/MeasureModeToolbarButton";
+import { createMeasureModeEscapeHandler } from "@lichtblick/suite-base/panels/shared/measureModeEscapeHandler";
+import useAppendOnlyKey from "@lichtblick/suite-base/panels/shared/useAppendOnlyKey";
 
 import { useStyles } from "./Plot.style";
 import { PlotCoordinator } from "./PlotCoordinator";
@@ -45,11 +49,11 @@ const Plot = (props: PlotProps): React.JSX.Element => {
     paths: series,
     showLegend,
     xAxisVal: xAxisMode,
-    legendDisplay = config.showSidebar === true ? "left" : "floating",
-    sidebarDimension = config.sidebarWidth ?? DEFAULT_SIDEBAR_DIMENSION,
+    legendDisplay,
+    sidebarDimension,
   } = config;
 
-  const { classes } = useStyles();
+  const { classes, cx } = useStyles();
   const theme = useTheme();
   const { t } = useTranslation("plot");
 
@@ -69,6 +73,7 @@ const Plot = (props: PlotProps): React.JSX.Element => {
   const { globalVariables } = useGlobalVariables();
   const getMessagePipelineState = useMessagePipelineGetter();
   const subscribeMessagePipeline = useMessagePipelineSubscribe();
+  const subscribeMessageRange = useSubscribeMessageRange();
 
   const {
     onMouseMove,
@@ -79,7 +84,7 @@ const Plot = (props: PlotProps): React.JSX.Element => {
     onClickPath,
     focusedPath,
     keyDownHandlers,
-    keyUphandlers,
+    keyUpHandlers,
     getPanelContextMenuItems,
   } = usePlotInteractionHandlers({
     config,
@@ -98,6 +103,40 @@ const Plot = (props: PlotProps): React.JSX.Element => {
   const { colorsByDatasetIndex, labelsByDatasetIndex, datasetsBuilder } = usePlotDataHandling(
     config,
     globalVariables,
+  );
+
+  const seriesValues = useMemo(
+    () =>
+      config.paths.map(
+        ({ value, enabled, timestampMethod }) => `${value}|${enabled}|${timestampMethod}`,
+      ),
+    [config.paths],
+  );
+  const stableSeriesKey = useAppendOnlyKey(seriesValues);
+  const deltaMeasureModeResetKey = `${xAxisMode}|${config.xAxisPath?.value ?? ""}|${stableSeriesKey}`;
+  const deltaMeasureMode = useDeltaMeasureMode({
+    coordinator,
+    renderer,
+    draggingRef,
+    resetKey: deltaMeasureModeResetKey,
+  });
+  const handleCanvasClick = useCallback(
+    (event: React.MouseEvent<HTMLElement>) => {
+      if (deltaMeasureMode.active) {
+        deltaMeasureMode.handleCanvasClick(event);
+        return;
+      }
+      onClick(event);
+    },
+    [deltaMeasureMode, onClick],
+  );
+  const isHoveringSelectablePoint = deltaMeasureMode.active && activeTooltip != undefined;
+  const mergedKeyDownHandlers = useMemo(
+    () => ({
+      ...keyDownHandlers,
+      escape: createMeasureModeEscapeHandler(deltaMeasureMode),
+    }),
+    [deltaMeasureMode, keyDownHandlers],
   );
 
   useEffect(() => {
@@ -164,7 +203,7 @@ const Plot = (props: PlotProps): React.JSX.Element => {
 
     const contentRect = canvasDiv.getBoundingClientRect();
 
-    const plotCoordinator = new PlotCoordinator(renderer, datasetsBuilder);
+    const plotCoordinator = new PlotCoordinator(renderer, datasetsBuilder, subscribeMessageRange);
     setCoordinator(plotCoordinator);
 
     plotCoordinator.setSize({
@@ -188,7 +227,7 @@ const Plot = (props: PlotProps): React.JSX.Element => {
       resizeObserver.disconnect();
       plotCoordinator.destroy();
     };
-  }, [canvasDiv, datasetsBuilder, renderer]);
+  }, [canvasDiv, datasetsBuilder, renderer, subscribeMessageRange]);
 
   const numSeries = config.paths.length;
   const tooltipContent = useMemo(() => {
@@ -223,7 +262,12 @@ const Plot = (props: PlotProps): React.JSX.Element => {
       overflow="hidden"
       position="relative"
     >
-      <PanelToolbar />
+      <MeasureModeToolbarButton
+        active={deltaMeasureMode.active}
+        onToggle={deltaMeasureMode.toggleActive}
+        title={t("measureMode")}
+        testId="plot-measure-mode-toggle"
+      />
       <Stack
         direction={legendDisplay === "top" ? "column" : "row"}
         flex="auto"
@@ -258,18 +302,35 @@ const Plot = (props: PlotProps): React.JSX.Element => {
         >
           <div className={classes.verticalBarWrapper} data-testid="vertical-bar-wrapper">
             <div
-              className={classes.canvasDiv}
+              className={cx(
+                classes.canvasDiv,
+                isHoveringSelectablePoint && classes.canvasDivPointer,
+              )}
               ref={setCanvasDiv}
               onWheel={onWheel}
               onMouseMove={onMouseMove}
               onMouseOut={onMouseOut}
-              onClick={onClick}
+              onClick={handleCanvasClick}
               onDoubleClick={onResetView}
             />
             <VerticalBars
               coordinator={coordinator}
               hoverComponentId={subscriberId}
               xAxisIsPlaybackTime={xAxisMode === "timestamp"}
+            />
+            <DeltaMarkerBars
+              coordinator={coordinator}
+              active={deltaMeasureMode.active}
+              markerA={deltaMeasureMode.markerA}
+              markerB={deltaMeasureMode.markerB}
+              colorsByDatasetIndex={colorsByDatasetIndex}
+              deltaRowLabel={t("delta")}
+              xColumnLabel={xAxisMode === "timestamp" ? t("timestamp") : t("xAxis")}
+              yColumnLabel={t("yAxis")}
+              markerALabel={t("markerA")}
+              markerBLabel={t("markerB")}
+              onRemoveMarkerA={deltaMeasureMode.removeMarkerA}
+              onRemoveMarkerB={deltaMeasureMode.removeMarkerB}
             />
           </div>
         </Tooltip>
@@ -287,7 +348,7 @@ const Plot = (props: PlotProps): React.JSX.Element => {
         )}
         <PanelContextMenu getItems={getPanelContextMenuItems} />
       </Stack>
-      <KeyListener global keyDownHandlers={keyDownHandlers} keyUpHandlers={keyUphandlers} />
+      <KeyListener global keyDownHandlers={mergedKeyDownHandlers} keyUpHandlers={keyUpHandlers} />
     </Stack>
   );
 };

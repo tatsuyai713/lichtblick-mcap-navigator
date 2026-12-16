@@ -5,6 +5,7 @@ import { ScaleOptions } from "chart.js";
 import { RefCallback, useEffect, useMemo } from "react";
 import { useResizeDetector } from "react-resize-detector";
 
+import { DEFAULT_X_END_TIME } from "@lichtblick/suite-base/panels/StateTransitions/hooks/constants";
 import { StateTransitionConfig } from "@lichtblick/suite-base/panels/StateTransitions/types";
 import { Bounds } from "@lichtblick/suite-base/types/Bounds";
 
@@ -43,8 +44,12 @@ const useChartScalesAndBounds = (
       border: {
         display: false,
       },
+      title: {
+        display: (config.xAxisLabel ?? "").length > 0,
+        text: config.xAxisLabel,
+      },
     };
-  }, []);
+  }, [config.xAxisLabel]);
 
   // Compute the fixed bounds (either via min/max x-axis config or end time since start).
   //
@@ -56,15 +61,13 @@ const useChartScalesAndBounds = (
   // below, otherwise playing through a recording will update the currentTimeSince start and return
   // a new fixedBounds reference which causes expensive downstream rendering.
   const fixedBounds = useMemo(() => {
-    if (endTimeSinceStart == undefined) {
-      return undefined;
-    }
+    const xDefaultMax = endTimeSinceStart ?? DEFAULT_X_END_TIME;
 
     if (config.xAxisMinValue != undefined || config.xAxisMaxValue != undefined) {
       return {
         x: {
           min: config.xAxisMinValue ?? 0,
-          max: config.xAxisMaxValue ?? endTimeSinceStart,
+          max: config.xAxisMaxValue ?? xDefaultMax,
         },
         y: { min: Number.MIN_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER },
       };
@@ -75,7 +78,7 @@ const useChartScalesAndBounds = (
     // than constantly adjusting the end time to the latest loaded state transition while data
     // is loading.
     return {
-      x: { min: 0, max: endTimeSinceStart },
+      x: { min: 0, max: xDefaultMax },
       y: { min: Number.MIN_SAFE_INTEGER, max: Number.MAX_SAFE_INTEGER },
     };
   }, [config.xAxisMaxValue, config.xAxisMinValue, endTimeSinceStart]);
@@ -102,24 +105,23 @@ const useChartScalesAndBounds = (
     refreshMode: "debounce",
   });
 
-  // Disable the wheel event for the chart wrapper div (which is where we use sizeRef)
-  //
-  // The chart component uses wheel events for zoom and pan. After adding more series, the logic
-  // expands the chart element beyond the visible area of the panel. When this happens, scrolling on
-  // the chart also scrolls the chart wrapper div and results in zooming that chart AND scrolling
-  // the panel. This behavior is undesirable.
-  //
-  // This effect registers a wheel event handler for the wrapper div to prevent scrolling. To scroll
-  // the panel the user will use the scrollbar.
+  // Plain wheel zooms the chart, so native scrolling is always blocked; Shift+wheel scrolls the
+  // panel instead. Some platforms turn Shift+wheel into deltaX, so fall back to it.
   useEffect(() => {
-    const el = sizeRef.current;
-    const handler = (ev: WheelEvent) => {
-      ev.preventDefault();
+    const element = sizeRef.current;
+    const handler = (event: WheelEvent) => {
+      event.preventDefault();
+      if (!event.shiftKey || !element?.parentElement) {
+        return;
+      }
+      // Stops the event before React's root listener so the chart's onWheel doesn't zoom.
+      event.stopPropagation();
+      element.parentElement.scrollTop += event.deltaY !== 0 ? event.deltaY : event.deltaX;
     };
 
-    el?.addEventListener("wheel", handler);
+    element?.addEventListener("wheel", handler);
     return () => {
-      el?.removeEventListener("wheel", handler);
+      element?.removeEventListener("wheel", handler);
     };
   }, [sizeRef]);
 

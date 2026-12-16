@@ -23,12 +23,14 @@ import {
   DraggedMessagePath,
   MessagePathDropStatus,
 } from "@lichtblick/suite-base/components/PanelExtensionAdapter";
-import { HUDItemManager } from "@lichtblick/suite-base/panels/ThreeDeeRender/HUDItemManager";
+import {
+  HUDItemManager,
+  HUDItem,
+} from "@lichtblick/suite-base/panels/ThreeDeeRender/HUDItemManager";
 import { ICameraHandler } from "@lichtblick/suite-base/panels/ThreeDeeRender/renderables/ICameraHandler";
 import IAnalytics from "@lichtblick/suite-base/services/IAnalytics";
 import { LabelPool } from "@lichtblick/three-text";
 
-import { HUDItem } from "./HUDItemManager";
 import { Input } from "./Input";
 import { MeshUpAxis, ModelCache } from "./ModelCache";
 import { PickedRenderable } from "./Picker";
@@ -44,7 +46,7 @@ import { ColorModeSettings } from "./renderables/colorMode";
 import { MarkerPool } from "./renderables/markers/MarkerPool";
 import { Quaternion, Vector3 } from "./ros";
 import { BaseSettings, CustomLayerSettings, SelectEntry } from "./settings";
-import { TransformTree } from "./transforms";
+import { AddTransformResult, TransformTree } from "./transforms";
 import { InterfaceMode } from "./types";
 
 export type RendererEvents = {
@@ -57,6 +59,12 @@ export type RendererEvents = {
     renderer: IRenderer,
   ) => void;
   selectedRenderable: (selection: PickedRenderable | undefined, renderer: IRenderer) => void;
+  renderableHovered: (
+    selections: PickedRenderable[],
+    cursorCoords: { x: number; y: number },
+    renderer: IRenderer,
+  ) => void;
+  hoverMoved: (cursorCoords: { x: number; y: number }, renderer: IRenderer) => void;
   parametersChange: (
     parameters: ReadonlyMap<string, ParameterValue> | undefined,
     renderer: IRenderer,
@@ -125,6 +133,15 @@ export type RendererConfig = {
     /** Ignore the <up_axis> tag in COLLADA files (matching rviz behavior) */
     ignoreColladaUpAxis?: boolean;
     meshUpAxis?: MeshUpAxis;
+    /**
+     * Fixed world-space directional light vs camera-attached headlight (RViz-style).
+     * Defaults to "fixed".
+     */
+    mainLightMode?: "fixed" | "headlight";
+    /** Intensity of the main directional scene light (default: Math.PI) */
+    directionalLightIntensity?: number;
+    /** Intensity of the ambient hemisphere light (default: 0.5 * Math.PI) */
+    hemisphereLightIntensity?: number;
     transforms?: {
       /** Toggles translation and rotation offset controls for frames */
       editable?: boolean;
@@ -300,7 +317,7 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
    * Should be called after `setCurrentTime` as been called
    * @param oldTime used to determine if seeked backwards
    */
-  handleSeek(oldTimeNs: bigint, allFrames?: readonly MessageEvent[]): void;
+  handleSeek(oldTimeNs: bigint): void;
 
   /**
    * Clears:
@@ -336,6 +353,9 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
 
   /** Update the color scheme and background color, rebuilding any materials as necessary */
   setColorScheme(colorScheme: "dark" | "light", backgroundColor: string | undefined): void;
+
+  /** Re-apply renderer scene settings such as lighting and tone mapping from the current config */
+  updateSceneRenderSettings(): void;
 
   /** Update the list of topics and rebuild all settings nodes when the identity
    * of the topics list changes */
@@ -384,13 +404,20 @@ export interface IRenderer extends EventEmitter<RendererEvents> {
     translation: Vector3,
     rotation: Quaternion,
     errorSettingsPath?: string[],
-  ): void;
+  ): AddTransformResult;
 
   removeTransform(childFrameId: string, parentFrameId: string, stamp: bigint): void;
 
   // Callback handlers
   animationFrame: () => void;
   queueAnimationFrame: () => void;
+
+  /**
+   * Resolves once all scene extensions have finished any in-flight asynchronous video decoding.
+   * Used by the panel to gate the frame barrier on a seek so the cursor parks on the target until
+   * the seek frame is actually rendered.
+   */
+  settleVideoDecodes(): Promise<void>;
 
   // Function to fetch an asset from Studio's asset manager.
   fetchAsset: BuiltinPanelExtensionContext["unstable_fetchAsset"];

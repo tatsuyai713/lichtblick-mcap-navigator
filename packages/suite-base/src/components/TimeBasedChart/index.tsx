@@ -369,12 +369,12 @@ export default function TimeBasedChart(props: Props): React.JSX.Element {
       });
     }
 
-    if (tooltipItems.length === 0) {
+    const element = tooltipItems[0]?.element;
+
+    if (!element) {
       setActiveTooltip(undefined);
       return;
     }
-
-    const element = tooltipItems[0]!.element;
 
     const canvasRect = canvasContainer.current?.getBoundingClientRect();
     if (canvasRect) {
@@ -540,6 +540,10 @@ export default function TimeBasedChart(props: Props): React.JSX.Element {
         ...defaultXTicksSettings,
         ...xAxes?.ticks,
       },
+      title: {
+        ...xAxes?.title,
+        color: theme.palette.text.primary,
+      },
     };
 
     return scale;
@@ -575,7 +579,7 @@ export default function TimeBasedChart(props: Props): React.JSX.Element {
         ...defaultYTicksSettings,
         ...yAxes.ticks,
       },
-    } as ScaleOptions;
+    };
   }, [bounds.y, yAxes, theme.palette]);
 
   const options = useMemo<ChartOptions>(() => {
@@ -786,7 +790,7 @@ export default function TimeBasedChart(props: Props): React.JSX.Element {
         slotProps={{ transition: { timeout: 0 } }}
       >
         <Stack direction="row" style={{ width }}>
-          <div className={classes.root} onDoubleClick={onResetZoom}>
+          <div className={classes.root} style={{ minHeight: height }} onDoubleClick={onResetZoom}>
             <HoverBar
               componentId={componentId}
               isPlaybackSeconds={xAxisIsPlaybackTime}

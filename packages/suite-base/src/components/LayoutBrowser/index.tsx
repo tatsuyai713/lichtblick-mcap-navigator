@@ -20,7 +20,7 @@ import {
 import * as _ from "lodash-es";
 import moment from "moment";
 import { useSnackbar } from "notistack";
-import { useEffect, useLayoutEffect, useMemo } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo } from "react";
 import useAsyncFn from "react-use/lib/useAsyncFn";
 
 import Logger from "@lichtblick/log";
@@ -37,14 +37,21 @@ import {
 import { LayoutData } from "@lichtblick/suite-base/context/CurrentLayoutContext/actions";
 import { useCurrentUser } from "@lichtblick/suite-base/context/CurrentUserContext";
 import { useLayoutManager } from "@lichtblick/suite-base/context/LayoutManagerContext";
+import {
+  WorkspaceStoreSelectors,
+  useWorkspaceStore,
+} from "@lichtblick/suite-base/context/Workspace/WorkspaceContext";
+import { useWorkspaceActions } from "@lichtblick/suite-base/context/Workspace/useWorkspaceActions";
 import { useAppConfigurationValue } from "@lichtblick/suite-base/hooks/useAppConfigurationValue";
 import useCallbackWithToast from "@lichtblick/suite-base/hooks/useCallbackWithToast";
 import { useLayoutActions } from "@lichtblick/suite-base/hooks/useLayoutActions";
+import { useLayoutFavorites } from "@lichtblick/suite-base/hooks/useLayoutFavorites";
 import { useLayoutNavigation } from "@lichtblick/suite-base/hooks/useLayoutNavigation";
 import { useLayoutTransfer } from "@lichtblick/suite-base/hooks/useLayoutTransfer";
 import { usePrompt } from "@lichtblick/suite-base/hooks/usePrompt";
 import { defaultPlaybackConfig } from "@lichtblick/suite-base/providers/CurrentLayoutProvider/reducers";
 import { AppEvent } from "@lichtblick/suite-base/services/IAnalytics";
+import { layoutIsFavorite } from "@lichtblick/suite-base/services/ILayoutManager";
 import { Layout, layoutIsShared } from "@lichtblick/suite-base/services/ILayoutStorage";
 
 import LayoutSection from "./LayoutSection";
@@ -66,8 +73,14 @@ export default function LayoutBrowser({
   const layoutManager = useLayoutManager();
   const [prompt, promptModal] = usePrompt();
   const analytics = useAnalytics();
+  const favorites = useLayoutFavorites();
+  const isFavorite = useCallback(
+    (layout: Layout) => layoutIsFavorite(favorites, layout),
+    [favorites],
+  );
 
   const currentLayoutId = useCurrentLayoutSelector(selectedLayoutIdSelector);
+  const { onSelectLayout, state, dispatch } = useLayoutNavigation();
   const {
     onRenameLayout,
     onDuplicateLayout,
@@ -75,9 +88,8 @@ export default function LayoutBrowser({
     onRevertLayout,
     onOverwriteLayout,
     confirmModal,
-  } = useLayoutActions();
+  } = useLayoutActions({ state, dispatch });
   const { importLayout, exportLayout } = useLayoutTransfer();
-  const { onSelectLayout, state, dispatch } = useLayoutNavigation();
   const onExportLayout = exportLayout;
 
   useLayoutEffect(() => {
@@ -118,43 +130,61 @@ export default function LayoutBrowser({
     { loading: true },
   );
 
+  const sortedLayouts = useMemo(() => {
+    if (!layouts.value) {
+      return undefined;
+    }
+    // Sort a copy: sorting the loaded arrays in place would lose their alphabetical order.
+    const favoritesFirst = (items: Layout[]) =>
+      [...items].sort((a, b) => Number(!isFavorite(a)) - Number(!isFavorite(b)));
+    return {
+      personal: favoritesFirst(layouts.value.personal),
+      shared: favoritesFirst(layouts.value.shared),
+    };
+  }, [isFavorite, layouts.value]);
+
   useEffect(() => {
     const processAction = async () => {
       if (!state.multiAction) {
         return;
       }
 
-      const id = state.multiAction.ids[0];
-      if (id) {
-        try {
-          switch (state.multiAction.action) {
-            case "delete":
-              await layoutManager.deleteLayout({ id: id as LayoutID });
-              break;
-            case "duplicate": {
-              const layout = await layoutManager.getLayout(id as LayoutID);
-              if (layout) {
-                await layoutManager.saveNewLayout({
-                  name: `${layout.name} copy`,
-                  data: layout.working?.data ?? layout.baseline.data,
-                  permission: "CREATOR_WRITE",
-                });
-              }
-              break;
+      const { ids, action } = state.multiAction;
+
+      const id = ids[0];
+      if (!id) {
+        return;
+      }
+
+      try {
+        switch (action) {
+          case "delete":
+            await layoutManager.deleteLayout({ id: id as LayoutID });
+            break;
+          case "duplicate": {
+            const layout = await layoutManager.getLayout(id as LayoutID);
+            if (layout) {
+              await layoutManager.saveNewLayout({
+                name: `${layout.name} copy`,
+                data: layout.working?.data ?? layout.baseline.data,
+                permission: "CREATOR_WRITE",
+              });
             }
-            case "revert":
-              await layoutManager.revertLayout({ id: id as LayoutID });
-              break;
-            case "save":
-              await layoutManager.overwriteLayout({ id: id as LayoutID });
-              break;
+            break;
           }
-        } catch (err: unknown) {
-          enqueueSnackbar(`Error processing layouts: ${(err as Error).message}`, {
-            variant: "error",
-          });
-          dispatch({ type: "clear-multi-action" });
+          case "revert":
+            await layoutManager.revertLayout({ id: id as LayoutID });
+            break;
+          case "save":
+            await layoutManager.overwriteLayout({ id: id as LayoutID });
+            break;
         }
+        dispatch({ type: "shift-multi-action" });
+      } catch (err: unknown) {
+        enqueueSnackbar(`Error processing layouts: ${(err as Error).message}`, {
+          variant: "error",
+        });
+        dispatch({ type: "clear-multi-action" });
       }
     };
 
@@ -178,6 +208,24 @@ export default function LayoutBrowser({
     });
   }, [reloadLayouts]);
 
+  const [enableNewTopNav = true] = useAppConfigurationValue<boolean>(AppSetting.ENABLE_NEW_TOPNAV);
+  const [hideSignInPrompt = false, setHideSignInPrompt] = useAppConfigurationValue<boolean>(
+    AppSetting.HIDE_SIGN_IN_PROMPT,
+  );
+
+  const { personal: personalExpanded, shared: sharedExpanded } = useWorkspaceStore(
+    WorkspaceStoreSelectors.selectLayoutSectionExpanded,
+  );
+  const { layoutBrowserActions } = useWorkspaceActions();
+  const { setPersonalSectionExpanded, setSharedSectionExpanded } = layoutBrowserActions;
+  const togglePersonalExpanded = useCallback(() => {
+    setPersonalSectionExpanded((expanded) => !expanded);
+  }, [setPersonalSectionExpanded]);
+
+  const toggleSharedExpanded = useCallback(() => {
+    setSharedSectionExpanded((expanded) => !expanded);
+  }, [setSharedSectionExpanded]);
+
   const createNewLayout = useCallbackWithToast(async () => {
     const name = `Unnamed layout ${moment(currentDateForStorybook).format("l")} at ${moment(
       currentDateForStorybook,
@@ -190,13 +238,20 @@ export default function LayoutBrowser({
     };
     const newLayout = await layoutManager.saveNewLayout({
       name,
-      data: layoutData as LayoutData,
+      data: layoutData,
       permission: "CREATOR_WRITE",
     });
-    void onSelectLayout(newLayout);
+    await onSelectLayout(newLayout);
+    setPersonalSectionExpanded(true);
 
-    void analytics.logEvent(AppEvent.LAYOUT_CREATE);
-  }, [currentDateForStorybook, layoutManager, onSelectLayout, analytics]);
+    analytics.logEvent(AppEvent.LAYOUT_CREATE);
+  }, [
+    currentDateForStorybook,
+    layoutManager,
+    onSelectLayout,
+    setPersonalSectionExpanded,
+    analytics,
+  ]);
 
   const onShareLayout = useCallbackWithToast(
     async (item: Layout) => {
@@ -212,11 +267,18 @@ export default function LayoutBrowser({
           data: item.working?.data ?? item.baseline.data,
           permission: "ORG_WRITE",
         });
-        void analytics.logEvent(AppEvent.LAYOUT_SHARE, { permission: item.permission });
+        analytics.logEvent(AppEvent.LAYOUT_SHARE, { permission: item.permission });
+        if (isFavorite(item)) {
+          // The shared copy is a new layout: keep it as a favorite, like the original.
+          await layoutManager.setFavorite(newLayout, { favorite: true }).catch((error: unknown) => {
+            log.error("Failed to mark shared layout as favorite", error);
+          });
+        }
+        setSharedSectionExpanded(true);
         await onSelectLayout(newLayout);
       }
     },
-    [analytics, layoutManager, onSelectLayout, prompt],
+    [analytics, isFavorite, layoutManager, onSelectLayout, prompt, setSharedSectionExpanded],
   );
 
   const onMakePersonalCopy = useCallbackWithToast(
@@ -225,19 +287,16 @@ export default function LayoutBrowser({
         id: item.id,
         name: `${item.name} copy`,
       });
+      setPersonalSectionExpanded(true);
       await onSelectLayout(newLayout);
-      void analytics.logEvent(AppEvent.LAYOUT_MAKE_PERSONAL_COPY, {
+      analytics.logEvent(AppEvent.LAYOUT_MAKE_PERSONAL_COPY, {
         permission: item.permission,
         syncStatus: item.syncInfo?.status,
       });
     },
-    [analytics, layoutManager, onSelectLayout],
+    [analytics, layoutManager, onSelectLayout, setPersonalSectionExpanded],
   );
 
-  const [enableNewTopNav = true] = useAppConfigurationValue<boolean>(AppSetting.ENABLE_NEW_TOPNAV);
-  const [hideSignInPrompt = false, setHideSignInPrompt] = useAppConfigurationValue<boolean>(
-    AppSetting.HIDE_SIGN_IN_PROMPT,
-  );
   const showSignInPrompt =
     signIn != undefined && !layoutManager.supportsSharing && !hideSignInPrompt;
 
@@ -298,12 +357,16 @@ export default function LayoutBrowser({
             <List className={classes.actionList} disablePadding>
               <ListItem disablePadding>
                 <ListItemButton onClick={createNewLayout}>
-                  <ListItemText disableTypography>Create new layout</ListItemText>
+                  <ListItemText data-testid="create-new-layout" disableTypography>
+                    Create new layout
+                  </ListItemText>
                 </ListItemButton>
               </ListItem>
               <ListItem disablePadding>
                 <ListItemButton onClick={importLayout}>
-                  <ListItemText disableTypography>Import from file…</ListItemText>
+                  <ListItemText data-testid="import-layout" disableTypography>
+                    Import from file…
+                  </ListItemText>
                 </ListItemButton>
               </ListItem>
             </List>
@@ -313,8 +376,10 @@ export default function LayoutBrowser({
         <LayoutSection
           disablePadding={enableNewTopNav}
           title={layoutManager.supportsSharing ? "Personal" : undefined}
+          expanded={personalExpanded}
+          onToggleExpanded={togglePersonalExpanded}
           emptyText="Add a new layout to get started with Lichtblick!"
-          items={layouts.value?.personal}
+          items={sortedLayouts?.personal}
           anySelectedModifiedLayouts={anySelectedModifiedLayouts}
           multiSelectedIds={state.selectedIds}
           selectedId={currentLayoutId}
@@ -332,8 +397,10 @@ export default function LayoutBrowser({
           <LayoutSection
             disablePadding={enableNewTopNav}
             title="Organization"
+            expanded={sharedExpanded}
+            onToggleExpanded={toggleSharedExpanded}
             emptyText="Your organization doesn’t have any shared layouts yet. Share a layout to collaborate with others."
-            items={layouts.value?.shared}
+            items={sortedLayouts?.shared}
             anySelectedModifiedLayouts={anySelectedModifiedLayouts}
             multiSelectedIds={state.selectedIds}
             selectedId={currentLayoutId}

@@ -20,6 +20,7 @@ import { StoreApi, useStore } from "zustand";
 import { useGuaranteedContext } from "@lichtblick/hooks";
 import { Immutable } from "@lichtblick/suite";
 import { AppSetting } from "@lichtblick/suite-base/AppSetting";
+import { AlertsContext } from "@lichtblick/suite-base/context/AlertsContext";
 import CurrentLayoutContext, {
   LayoutState,
 } from "@lichtblick/suite-base/context/CurrentLayoutContext";
@@ -31,9 +32,12 @@ import {
   PlayerState,
   SubscribePayload,
 } from "@lichtblick/suite-base/players/types";
+import { getTelemetry } from "@lichtblick/suite-base/util/telemetry";
 
 import MessageOrderTracker from "./MessageOrderTracker";
+import { PIPELINE_TELEMETRY_METRICS } from "./constants";
 import { pauseFrameForPromises, FramePromise } from "./pauseFrameForPromise";
+import { recordPipelineTickTelemetry } from "./pipelineTelemetry";
 import {
   MessagePipelineInternalState,
   createMessagePipelineStore,
@@ -100,6 +104,11 @@ const selectSubscriptions = (state: MessagePipelineInternalState) => state.publi
 
 export function MessagePipelineProvider({ children, player }: ProviderProps): React.ReactElement {
   const promisesToWaitForRef = useRef<FramePromise[]>([]);
+  const previousPlayerRef = useRef<Player | undefined>();
+  const alertsStore = useContext(AlertsContext);
+  const clearAlerts = useCallback(() => {
+    alertsStore?.getState().actions.clearAlerts();
+  }, [alertsStore]);
 
   // We make a new store when the player changes. This throws away any state from the previous store
   // and re-creates the pipeline functions and references. We make a new store to avoid holding onto
@@ -179,6 +188,14 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
     };
   }, [currentLayoutContext, player]);
 
+  // Session alerts from message converters should not carry over when switching to a new player.
+  useEffect(() => {
+    if (previousPlayerRef.current != undefined && previousPlayerRef.current !== player) {
+      clearAlerts();
+    }
+    previousPlayerRef.current = player;
+  }, [player, clearAlerts]);
+
   useEffect(() => {
     const dispatch = store.getState().dispatch;
     if (!player) {
@@ -196,6 +213,7 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
       msPerFrameRef,
       promisesToWaitForRef,
       store,
+      clearAlerts,
     });
     player.setListener(listener);
     return () => {
@@ -207,7 +225,7 @@ export function MessagePipelineProvider({ children, player }: ProviderProps): Re
         renderDone: undefined,
       });
     };
-  }, [player, store]);
+  }, [player, store, clearAlerts]);
 
   return <ContextInternal.Provider value={store}>{children}</ContextInternal.Provider>;
 }
@@ -251,11 +269,12 @@ function createPlayerListener(args: {
   msPerFrameRef: React.MutableRefObject<number>;
   promisesToWaitForRef: React.MutableRefObject<FramePromise[]>;
   store: StoreApi<MessagePipelineInternalState>;
+  clearAlerts: () => void;
 }): {
   listener: (state: PlayerState) => Promise<void>;
   cleanupListener: () => void;
 } {
-  const { msPerFrameRef, promisesToWaitForRef, store } = args;
+  const { msPerFrameRef, promisesToWaitForRef, store, clearAlerts } = args;
   const updateState = store.getState().dispatch;
   const messageOrderTracker = new MessageOrderTracker();
   let closed = false;
@@ -269,6 +288,11 @@ function createPlayerListener(args: {
     if (resolveFn) {
       throw new Error("New playerState was emitted before last playerState was rendered.");
     }
+
+    // Telemetry is checked once per tick; when disabled nothing below computes or allocates for it.
+    const telemetry = getTelemetry();
+    const telemetryEnabled = telemetry.isEnabled();
+    const telemetryStart = telemetryEnabled ? performance.now() : 0;
 
     // check for any out-of-order or out-of-sync messages
     const alerts = messageOrderTracker.update(listenerPlayerState);
@@ -318,9 +342,16 @@ function createPlayerListener(args: {
     }
 
     if (prevPlayerId != undefined && listenerPlayerState.playerId !== prevPlayerId) {
+      clearAlerts();
       store.getState().reset();
     }
     prevPlayerId = listenerPlayerState.playerId;
+
+    // The reducer only buckets messages when the array reference differs from the one it holds;
+    // capture that reference (after any reset) so telemetry skips re-emitted arrays the same way.
+    const previousMessages = telemetryEnabled
+      ? store.getState().public.playerState.activeData?.messages
+      : undefined;
 
     updateState({
       type: "update-player-state",
@@ -328,7 +359,25 @@ function createPlayerListener(args: {
       renderDone,
     });
 
+    if (telemetryEnabled) {
+      recordPipelineTickTelemetry(
+        telemetry,
+        store.getState(),
+        listenerPlayerState.activeData?.messages,
+        previousMessages,
+      );
+    }
+
     await promise;
+
+    if (telemetryEnabled) {
+      telemetry.observe(
+        PIPELINE_TELEMETRY_METRICS.listenerDispatchDurationMs,
+        performance.now() - telemetryStart,
+        "ms",
+        "pipeline",
+      );
+    }
   };
   return {
     listener,

@@ -3,20 +3,27 @@
 .DS_Store
 .eslintcache
 .webpack/
+.webpack-desktop/
+benchmark/.artifacts/
 ci/apt/packages
 dist/
 node_modules/
 storybook-screenshots/
 storybook-static/
+tmp/
 # for jest --coverage
 coverage/
 .env
 
 # E2E tests
+.playwright-mcp/
 e2e/reports
 e2e/tests/reports/desktop/*
 e2e/tests/reports/web/*
 e2e/tmp/*
+benchmark/e2e/reports/*
+benchmark/test-results/*
+benchmark/e2e/test-results/
 test-results/*
 
 # Yarn
@@ -35,3 +42,4 @@ eslint-report.json
 # MCAP
 mcap-data
 *.mcap
+blob-report/*

@@ -11,16 +11,16 @@ import * as _ from "lodash-es";
 import { debouncePromise } from "@lichtblick/den/async";
 import { filterMap } from "@lichtblick/den/collection";
 import { parseMessagePath } from "@lichtblick/message-path";
-import { toSec, subtract as subtractTime } from "@lichtblick/rostime";
+import { subtract as subtractTime, toSec } from "@lichtblick/rostime";
 import { Immutable, Time } from "@lichtblick/suite";
 import { simpleGetMessagePathDataItems } from "@lichtblick/suite-base/components/MessagePathSyntax/simpleGetMessagePathDataItems";
 import { stringifyMessagePath } from "@lichtblick/suite-base/components/MessagePathSyntax/stringifyRosPath";
 import { fillInGlobalVariablesInPath } from "@lichtblick/suite-base/components/MessagePathSyntax/useCachedGetMessagePathDataItems";
+import { UseSubscribeMessageRange } from "@lichtblick/suite-base/components/PanelExtensionAdapter/useSubscribeMessageRange";
 import { Bounds1D } from "@lichtblick/suite-base/components/TimeBasedChart/types";
 import { GlobalVariables } from "@lichtblick/suite-base/hooks/useGlobalVariables";
-import { MessageBlock, PlayerState } from "@lichtblick/suite-base/players/types";
+import { PlayerState, Topic } from "@lichtblick/suite-base/players/types";
 import { Bounds } from "@lichtblick/suite-base/types/Bounds";
-import delay from "@lichtblick/suite-base/util/delay";
 import { getContrastColor, getLineColor } from "@lichtblick/suite-base/util/plotColors";
 
 import { OffscreenCanvasRenderer } from "./OffscreenCanvasRenderer";
@@ -37,15 +37,19 @@ import {
   InteractionEvent,
   PlotCoordinatorEventTypes,
   Scale,
+  SlidingWindow,
   UpdateAction,
+  YScale,
 } from "./types";
 import { isReferenceLinePlotPathType, PlotConfig } from "./utils/config";
+import { pathToSubscribePayload } from "./utils/subscription";
+import { getSlidingWindow, getSlidingWindowBounds } from "./utils/timeWindow";
 
 const replaceUndefinedWithEmptyDataset = (dataset: Dataset | undefined) => dataset ?? { data: [] };
 
 /**
  * PlotCoordinator interfaces commands and updates between the dataset builder and the chart
- * renderer.
+ * renderer. Uses subscribeMessageRange for full dataset history.
  */
 export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
   private renderer: OffscreenCanvasRenderer;
@@ -54,7 +58,7 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
   private configBounds: ConfigBounds = { x: {}, y: {} };
   private globalBounds?: Immutable<Partial<Bounds1D>>;
   private datasetRange?: Bounds1D;
-  private followRange?: number;
+  private slidingWindow?: SlidingWindow;
   private interactionBounds?: Bounds;
   private lastSeekTime = NaN;
   /** Normalized series from latest config */
@@ -71,23 +75,48 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     bounds: { x: undefined, y: undefined },
   };
   private latestXScale?: Scale;
+  private latestYScale?: YScale;
   private queueDispatchRender = debouncePromise(this.dispatchRender.bind(this));
   private queueDispatchDownsample = debouncePromise(this.dispatchDownsample.bind(this));
   private queueDatasetsRender = debouncePromise(this.dispatchDatasetsRender.bind(this));
-  private queueBlocks = debouncePromise(this.dispatchBlocks.bind(this));
   private destroyed = false;
-  private latestBlocks?: Immutable<(MessageBlock | undefined)[]>;
 
-  public constructor(renderer: OffscreenCanvasRenderer, builder: IDatasetsBuilder) {
+  private readonly subscribeMessageRange: UseSubscribeMessageRange;
+  private readonly rangeSubscriptionCancels = new Map<
+    string,
+    {
+      cancel: () => void;
+      seriesKeys: ReadonlySet<SeriesConfigKey>;
+      active: boolean;
+    }
+  >();
+  private startTime: Immutable<Time> | undefined;
+  private seriesKeysByTopic = new Map<string, Set<SeriesConfigKey>>();
+  /** Tracks activeData.topics reference to detect when topics change (e.g. user script update).*/
+  private lastTopicsRef: readonly Topic[] | undefined;
+
+  public constructor(
+    renderer: OffscreenCanvasRenderer,
+    builder: IDatasetsBuilder,
+    subscribeMessageRange: UseSubscribeMessageRange,
+  ) {
     super();
-
     this.renderer = renderer;
     this.datasetsBuilder = builder;
+    this.subscribeMessageRange = subscribeMessageRange;
   }
 
   /** Stop the coordinator from sending any future updates to the renderer. */
   public destroy(): void {
+    for (const { cancel } of this.rangeSubscriptionCancels.values()) {
+      cancel();
+    }
+    this.rangeSubscriptionCancels.clear();
     this.destroyed = true;
+  }
+
+  private isDestroyed(): boolean {
+    return this.destroyed;
   }
 
   public setShouldSync({ shouldSync }: { shouldSync: boolean }): void {
@@ -105,11 +134,37 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     }
 
     const { messages, lastSeekTime, currentTime, startTime } = activeData;
+    this.startTime = startTime;
 
-    if (this.isTimeseriesPlot) {
-      const secondsSinceStart = toSec(subtractTime(currentTime, startTime));
-      this.currentSeconds = secondsSinceStart;
+    // When individual topic object references change (e.g. user script source code updated),
+    // mark only the affected subscriptions as inactive so subscribeTopicRanges re-creates
+    // them with fresh batch iterators, leaving unaffected topics untouched.
+    if (activeData.topics !== this.lastTopicsRef) {
+      const oldTopicsByName = new Map<string, Topic>();
+      if (this.lastTopicsRef) {
+        for (const topic of this.lastTopicsRef) {
+          oldTopicsByName.set(topic.name, topic);
+        }
+      }
+      this.lastTopicsRef = activeData.topics;
+
+      for (const [topicName, entry] of this.rangeSubscriptionCancels) {
+        const oldTopic = oldTopicsByName.get(topicName);
+        const newTopic = activeData.topics.find((t) => t.name === topicName);
+        // Invalidate if the topic is new or its object reference changed
+        if (oldTopic == undefined || oldTopic !== newTopic) {
+          entry.active = false;
+        }
+      }
     }
+
+    this.subscribeTopicRanges(this.seriesKeysByTopic);
+
+    // Live sources move the time and the dataset range together; queueing a render for each would
+    // draw the same sliding window twice, so a single render is queued at the end.
+    let shouldRender =
+      this.isTimeseriesPlot &&
+      this.updateCurrentSeconds(toSec(subtractTime(currentTime, startTime)));
 
     if (lastSeekTime !== this.lastSeekTime) {
       this.currentValuesByConfigIndex = [];
@@ -140,14 +195,6 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
 
     const handlePlayerStateResult = this.datasetsBuilder.handlePlayerState(state);
 
-    const blocks = state.progress.messageCache?.blocks;
-    if (blocks && this.datasetsBuilder.handleBlocks) {
-      this.latestBlocks = blocks;
-      this.queueBlocks(activeData.startTime, blocks);
-    }
-
-    // There's no result from the builder so we clear dataset range and trigger a render so
-    // we can fall back to other ranges
     if (!handlePlayerStateResult) {
       this.datasetRange = undefined;
       this.queueDispatchRender();
@@ -160,6 +207,10 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     // axis
     if (!_.isEqual(this.datasetRange, newRange)) {
       this.datasetRange = handlePlayerStateResult.range;
+      shouldRender = true;
+    }
+
+    if (shouldRender) {
       this.queueDispatchRender();
     }
 
@@ -180,13 +231,10 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     if (!this.isTimeseriesPlot) {
       this.currentSeconds = undefined;
     }
-    this.followRange = config.followingViewWidth;
+    this.slidingWindow = getSlidingWindow(config);
 
-    const newConfigBounds = {
-      x: {
-        max: config.maxXValue,
-        min: config.minXValue,
-      },
+    const newConfigBounds: ConfigBounds = {
+      x: this.slidingWindow ? {} : { max: config.maxXValue, min: config.minXValue },
       y: {
         max: config.maxYValue == undefined ? undefined : +config.maxYValue,
         min: config.minYValue == undefined ? undefined : +config.minYValue,
@@ -203,7 +251,7 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
       }
 
       const value = +path.value;
-      if (isNaN(value)) {
+      if (Number.isNaN(value)) {
         return;
       }
 
@@ -215,13 +263,15 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
 
     this.updateAction.showXAxisLabels = config.showXAxisLabels;
     this.updateAction.showYAxisLabels = config.showYAxisLabels;
+    this.updateAction.xAxisLabel = config.xAxisLabel;
+    this.updateAction.yAxisLabel = config.yAxisLabel;
     this.updateAction.referenceLines = referenceLines;
 
     if (configYBoundsChanged) {
       // Config changes to yBounds always takes precedence over user interaction changes like pan/zoom
       this.updateAction.yBounds = this.configBounds.y;
     }
-
+    const newSeriesKeysByTopic = new Map<string, Set<SeriesConfigKey>>();
     const newCurrentValuesByConfigIndex: unknown[] = [];
     this.series = filterMap(config.paths, (path, idx): Immutable<SeriesItem> | undefined => {
       if (isReferenceLinePlotPathType(path)) {
@@ -257,6 +307,13 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
       }
 
       const color = getLineColor(path.color, idx);
+
+      if (pathToSubscribePayload(filledParsed, "full") != undefined) {
+        const keys = newSeriesKeysByTopic.get(filledParsed.topicName) ?? new Set<SeriesConfigKey>();
+        keys.add(key);
+        newSeriesKeysByTopic.set(filledParsed.topicName, keys);
+      }
+
       return {
         key,
         configIndex: idx,
@@ -270,6 +327,14 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
         enabled: path.enabled,
       };
     });
+
+    // If the builder uses a separate x-axis topic (e.g. custom x-axis), subscribe to it too.
+    const xTopic = this.datasetsBuilder.getXTopic?.();
+    if (xTopic && !newSeriesKeysByTopic.has(xTopic)) {
+      newSeriesKeysByTopic.set(xTopic, new Set<SeriesConfigKey>());
+    }
+
+    this.seriesKeysByTopic = newSeriesKeysByTopic;
 
     this.currentValuesByConfigIndex = newCurrentValuesByConfigIndex;
     this.emit("currentValuesChanged", this.currentValuesByConfigIndex);
@@ -344,9 +409,18 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     return await this.datasetsBuilder.getCsvData();
   }
 
-  /**
-   * Return true if the plot viewport has deviated from the config or dataset bounds and can reset
-   */
+  private updateCurrentSeconds(secondsSinceStart: number): boolean {
+    const moved = secondsSinceStart !== this.currentSeconds;
+    this.currentSeconds = secondsSinceStart;
+    // A sliding window is placed at the current time. A source with a fixed range (file playback)
+    // never changes the dataset range, so nothing else would re-render the axis and it would stay
+    // where the panel was first drawn. A zoomed/panned or synced x-axis does not follow the time,
+    // so there is nothing to re-render then.
+    return (
+      this.slidingWindow != undefined && moved && !this.interactionBounds && !this.globalBounds
+    );
+  }
+
   private canReset(): boolean {
     if (this.interactionBounds) {
       return true;
@@ -360,37 +434,23 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     return false;
   }
 
-  /**
-   * Get the xBounds if we cleared the interaction and global bounds (i.e) reset
-   * back to the config or dataset bounds
-   */
   private getXResetBounds(): Partial<Bounds1D> {
-    const currentSecondsIfFollowMode =
-      this.isTimeseriesPlot && this.followRange != undefined && this.currentSeconds != undefined
-        ? this.currentSeconds
-        : undefined;
-    const xMax = currentSecondsIfFollowMode ?? this.configBounds.x.max ?? this.datasetRange?.max;
+    if (this.slidingWindow && this.currentSeconds != undefined) {
+      return getSlidingWindowBounds(this.currentSeconds, this.slidingWindow);
+    }
 
-    const xMinIfFollowMode =
-      this.isTimeseriesPlot && this.followRange != undefined && xMax != undefined
-        ? xMax - this.followRange
-        : undefined;
-    const xMin = xMinIfFollowMode ?? this.configBounds.x.min ?? this.datasetRange?.min;
-
-    return { min: xMin, max: xMax };
+    return {
+      min: this.configBounds.x.min ?? this.datasetRange?.min,
+      max: this.configBounds.x.max ?? this.datasetRange?.max,
+    };
   }
 
   private getXBounds(): Partial<Bounds1D> {
-    // Interaction, synced global bounds override the config and data source bounds in precedence
     const resetBounds = this.getXResetBounds();
     return {
       min: this.interactionBounds?.x.min ?? this.globalBounds?.min ?? resetBounds.min,
       max: this.interactionBounds?.x.max ?? this.globalBounds?.max ?? resetBounds.max,
     };
-  }
-
-  private isDestroyed(): boolean {
-    return this.destroyed;
   }
 
   private async dispatchRender(): Promise<void> {
@@ -409,9 +469,7 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
     const haveInteractionEvents = (this.updateAction.interactionEvents?.length ?? 0) > 0;
 
     const action = this.updateAction;
-    this.updateAction = {
-      type: "update",
-    };
+    this.updateAction = { type: "update" };
 
     const bounds = await this.renderer.update(action);
     if (this.isDestroyed()) {
@@ -462,40 +520,97 @@ export class PlotCoordinator extends EventEmitter<PlotCoordinatorEventTypes> {
       return;
     }
 
-    this.latestXScale = await this.renderer.updateDatasets(datasets);
+    const scales = await this.renderer.updateDatasets(datasets);
     if (this.isDestroyed()) {
       return;
     }
+    this.latestXScale = scales.x;
+    this.latestYScale = scales.y;
     this.emit("xScaleChanged", this.latestXScale);
+    this.emit("yScaleChanged", this.latestYScale);
   }
 
-  private async dispatchBlocks(
-    startTime: Immutable<Time>,
-    blocks: Immutable<(MessageBlock | undefined)[]>,
-  ): Promise<void> {
-    if (!this.datasetsBuilder.handleBlocks) {
+  private cancelTopicSubscription(topic: string): void {
+    this.rangeSubscriptionCancels.get(topic)?.cancel();
+    this.rangeSubscriptionCancels.delete(topic);
+  }
+
+  private seriesKeysChanged(
+    previousKeys: ReadonlySet<SeriesConfigKey>,
+    currentKeys: ReadonlySet<SeriesConfigKey>,
+  ): boolean {
+    if (previousKeys.size !== currentKeys.size) {
+      return true;
+    }
+    for (const key of currentKeys) {
+      if (!previousKeys.has(key)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private subscribeTopicRanges(seriesKeysByTopic: Map<string, Set<SeriesConfigKey>>): void {
+    const handleMessageRange = this.datasetsBuilder.handleMessageRange?.bind(this.datasetsBuilder);
+
+    if (!handleMessageRange) {
       return;
     }
 
-    await this.datasetsBuilder.handleBlocks(startTime, blocks, async () => {
-      this.queueDispatchDownsample();
-      // When blocks are fully loaded and a user splits the panel, we are able to process all of the
-      // blocks synchronously. However this creates a poor UX experience for large datasets by
-      // showing nothing on the plot for many seconds while the postMessage prepares a massive send.
-      // This send also hangs the main thread.
-      //
-      // Instead of doing this all synchronously and stalling main thread, we artificially break up
-      // block loading to periodically dispatch the loaded data and render it. This avoids stalling
-      // the main thread and provides visual feedabck to the user that data is loading on the plot.
-      //
-      // await Promise.resolve() does not work as it does not yield enough to the main thread to
-      // dispatch and render.
-      await delay(0);
+    // Cancel subscriptions for topics that are no longer needed
+    for (const topic of this.rangeSubscriptionCancels.keys()) {
+      if (!seriesKeysByTopic.has(topic)) {
+        this.cancelTopicSubscription(topic);
+      }
+    }
 
-      // Bail processing if the coordinator has been destroyed or if our input blocks have changed
-      // This lets us start processing new input blocks instead of continuing to work on stale
-      // blocks.
-      return this.isDestroyed() || this.latestBlocks !== blocks;
-    });
+    // Start subscriptions only for new or changed topics
+    for (const [topic, currentKeys] of seriesKeysByTopic) {
+      const existing = this.rangeSubscriptionCancels.get(topic);
+      if (existing?.seriesKeys) {
+        // Retry if previous subscription was inactive (no-op cancel from missing getBatchIterator)
+        if (!this.seriesKeysChanged(existing.seriesKeys, currentKeys) && existing.active) {
+          continue;
+        }
+        this.cancelTopicSubscription(topic);
+      }
+
+      // Use a mutable container so the async onNewRangeIterator callback can update `active`
+      // after it fires. Without this, `active` would always be `false` because it's captured
+      // synchronously before the async callback runs, causing every frame to cancel and
+      // recreate all subscriptions.
+      const entry: {
+        cancel: () => void;
+        seriesKeys: ReadonlySet<SeriesConfigKey>;
+        active: boolean;
+      } = {
+        cancel: () => {},
+        seriesKeys: new Set(currentKeys),
+        active: false,
+      };
+
+      const cancel = this.subscribeMessageRange({
+        topic,
+        onNewRangeIterator: async (batchIterator) => {
+          entry.active = true;
+          let isReset = true;
+          for await (const batch of batchIterator) {
+            if (this.isDestroyed()) {
+              return;
+            }
+            const startTime = this.startTime;
+            if (!startTime) {
+              continue;
+            }
+            handleMessageRange(batch, { isReset }, startTime);
+            isReset = false;
+            this.queueDispatchDownsample();
+          }
+        },
+      });
+
+      entry.cancel = cancel;
+      this.rangeSubscriptionCancels.set(topic, entry);
+    }
   }
 }

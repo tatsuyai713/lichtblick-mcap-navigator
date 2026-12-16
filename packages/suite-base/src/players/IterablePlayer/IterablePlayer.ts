@@ -30,6 +30,7 @@ import NoopMetricsCollector from "@lichtblick/suite-base/players/NoopMetricsColl
 import PlayerAlertManager from "@lichtblick/suite-base/players/PlayerAlertManager";
 import { subtractTimes } from "@lichtblick/suite-base/players/UserScriptPlayer/transformerWorker/typescript/userUtils/time";
 import { PLAYER_CAPABILITIES } from "@lichtblick/suite-base/players/constants";
+import { applySamplingGuardToSubscriptions } from "@lichtblick/suite-base/players/samplingGuard";
 import {
   AdvertiseOptions,
   Player,
@@ -44,17 +45,27 @@ import {
   TopicSelection,
   TopicStats,
 } from "@lichtblick/suite-base/players/types";
+import { HIGH_FREQUENCY_ALERT } from "@lichtblick/suite-base/players/utils/constants";
 import { isTopicHighFrequency } from "@lichtblick/suite-base/players/utils/isTopicHighFrequency";
 import { RosDatatypes } from "@lichtblick/suite-base/types/RosDatatypes";
 import delay from "@lichtblick/suite-base/util/delay";
+import {
+  getTelemetry,
+  type TelemetryEventName,
+  type TelemetryLabels,
+  type TelemetryPhase,
+} from "@lichtblick/suite-base/util/telemetry";
 
 import { BlockLoader } from "./BlockLoader";
 import { BufferedIterableSource } from "./BufferedIterableSource";
 import {
+  GetBackfillMessagesArgs,
   IDeserializedIterableSource,
   ISerializedIterableSource,
   IteratorResult,
 } from "./IIterableSource";
+import { coversFullRange } from "./coversFullRange";
+import { memoryMetricName } from "./memoryMetricName";
 
 const log = Log.getLogger(__filename);
 // Number of bytes that we aim to keep in the cache.
@@ -82,7 +93,24 @@ const SEEK_ON_START_NS = BigInt(99 * 1e6);
 const MEMORY_INFO_BUFFERED_MSGS = "Buffered messages";
 
 const EMPTY_ARRAY = Object.freeze([]);
-export type IterablePlayerOptions = {
+
+/**
+ * Hook invoked on a seek to optionally expand the backfill messages before they are emitted, e.g.
+ * to replay a video GOP so a P/B-frame is decodable. It receives the raw backfill messages, a
+ * function to fetch further backfill from the source, and a getter for the current abort signal,
+ * and returns the (possibly expanded) message set. Kept generic so the player carries no
+ * codec-specific knowledge; the data-source layer decides whether to supply one.
+ *
+ * Not exported: it is referenced only by `IterablePlayerOptions` below; consumers supply a
+ * structurally-compatible function (e.g. `expandVideoSeekBackfill`) without naming the type.
+ */
+type ExpandBackfill = (
+  messages: MessageEvent[],
+  getBackfillMessages: (args: GetBackfillMessagesArgs) => Promise<MessageEvent[]>,
+  getAbortSignal: () => AbortSignal | undefined,
+) => Promise<MessageEvent[]>;
+
+type IterablePlayerOptions = {
   metricsCollector?: PlayerMetricsCollectorInterface;
 
   source: IDeserializedIterableSource | ISerializedIterableSource;
@@ -103,6 +131,10 @@ export type IterablePlayerOptions = {
 
   // Max. time that messages will be buffered ahead for smoother playback. (default: 10sec)
   readAheadDuration?: Time;
+
+  // Optional hook to expand the seek backfill (e.g. replay a video GOP). No-op when omitted,
+  // keeping the player free of codec-specific knowledge.
+  expandBackfill?: ExpandBackfill;
 };
 
 type IterablePlayerState =
@@ -135,6 +167,7 @@ export class IterablePlayer implements Player {
   #start?: Time;
   #end?: Time;
   #enablePreload = true;
+  readonly #expandBackfill?: ExpandBackfill;
 
   // next read start time indicates where to start reading for the next tick
   // after a tick read, it is set to 1nsec past the end of the read operation (preparing for the next tick)
@@ -175,6 +208,7 @@ export class IterablePlayer implements Player {
   #bufferedSource: IDeserializedIterableSource;
   // Buffering source implementation. We store a reference to it here so we can access buffer information such as loaded ranges & memory size.
   #bufferImpl: BufferedIterableSource;
+  readonly #deserializingSource?: DeserializingIterableSource;
 
   // Some states register an abort controller to signal they should abort
   #abort?: AbortController;
@@ -186,6 +220,7 @@ export class IterablePlayer implements Player {
   #blockLoadingProcess?: Promise<void>;
 
   #messageRangeSource?: IDeserializedIterableSource;
+  #samplingEnabled: boolean = false;
 
   #queueEmitState: ReturnType<typeof debouncePromise>;
 
@@ -194,6 +229,19 @@ export class IterablePlayer implements Player {
   #metadata: readonly Metadata[] = Object.freeze([]);
 
   #untilTime?: Time;
+
+  // --- Phase telemetry. Every emit is guarded by getTelemetry().isEnabled().
+  // #firstMessageSeen and #blockLoadingStarted are cheap booleans set unconditionally (no
+  // allocation); only the event emission that reads them is gated. The #telemetryPlaybackActive /
+  // #telemetryClose / #telemetryPreload markers pair start/end events and only leave their
+  // initial value once a start event has been emitted, i.e. while telemetry is enabled. Close and
+  // preload are emitted at most once per player. ---
+  #telemetryLabels?: TelemetryLabels;
+  #firstMessageSeen = false;
+  #telemetryPlaybackActive = false;
+  #telemetryClose: "pending" | "active" | "done" = "pending";
+  #telemetryPreload: "pending" | "active" | "done" = "pending";
+  #blockLoadingStarted = false;
 
   /** Promise that resolves when the player is closed. Only used for testing currently */
   public readonly isClosed: Promise<void>;
@@ -205,10 +253,10 @@ export class IterablePlayer implements Player {
       urlParams,
       source,
       name,
-
       enablePreload,
       sourceId,
       readAheadDuration = { sec: 10, nsec: 0 },
+      expandBackfill,
     } = options;
 
     this.#iterableSource = source;
@@ -222,7 +270,8 @@ export class IterablePlayer implements Player {
         maxCacheSizeBytes: 300 * MEGABYTE_IN_BYTES, // 300mb
       });
       this.#bufferImpl = bufferInterface;
-      this.#bufferedSource = new DeserializingIterableSource(bufferInterface);
+      this.#deserializingSource = new DeserializingIterableSource(bufferInterface);
+      this.#bufferedSource = this.#deserializingSource;
     }
 
     this.#name = name;
@@ -232,6 +281,7 @@ export class IterablePlayer implements Player {
 
     this.#enablePreload = enablePreload ?? true;
     this.#sourceId = sourceId;
+    this.#expandBackfill = expandBackfill;
 
     this.isClosed = new Promise((resolveClose) => {
       this.#resolveIsClosed = resolveClose;
@@ -270,6 +320,7 @@ export class IterablePlayer implements Player {
       this.#untilTime = clampTime(opt.untilTime, this.#start, this.#end);
     }
     this.#isPlaying = true;
+    this.#onPlaybackStarted();
 
     // If we are idling we can start playing, if we have a next state queued we let that state
     // finish and it will see that we should be playing
@@ -287,6 +338,7 @@ export class IterablePlayer implements Player {
     // clear out last tick millis so we don't read a huge chunk when we unpause
     this.#lastTickMillis = undefined;
     this.#isPlaying = false;
+    this.#onPlaybackEnded("pause");
     this.#untilTime = undefined;
     this.#lastRangeMillis = undefined;
     if (this.#state === "play") {
@@ -305,6 +357,9 @@ export class IterablePlayer implements Player {
   }
 
   public seekPlayback(time: Time): void {
+    // Records the request: the seek may still be deferred until initialization or be a no-op.
+    this.#emitPhase("seek.requested", "instant");
+
     // Wait to perform seek until initialization is complete
     if (this.#state === "preinit" || this.#state === "initialize") {
       log.debug(`Ignoring seek, state=${this.#state}`);
@@ -341,7 +396,21 @@ export class IterablePlayer implements Player {
 
   public setSubscriptions(newSubscriptions: SubscribePayload[]): void {
     log.debug("set subscriptions", newSubscriptions);
-    this.#subscriptions = newSubscriptions;
+    this.#subscriptions = applySamplingGuardToSubscriptions(newSubscriptions);
+    this.#samplingEnabled = this.#subscriptions.some(
+      (subscription) => subscription.samplingRequest?.mode === "latest-per-render-tick",
+    );
+    // Warn once when sampling is requested on a deserialized source, where it is not supported.
+    // Sampling (latest-per-render-tick) is only implemented for serialized sources via
+    // DeserializingIterableSource. For deserialized sources all messages are yielded as-is.
+    if (!this.#samplingEnabled && this.#deserializingSource == undefined) {
+      log.debug(
+        "latest-per-render-tick sampling is not supported for deserialized sources. Messages will be delivered without sampling.",
+      );
+    }
+    if (!this.#samplingEnabled) {
+      this.#deserializingSource?.setSamplingWindowEnd(undefined);
+    }
 
     const allTopics: TopicSelection = new Map(
       this.#subscriptions.map((subscription) => [subscription.topic, subscription]),
@@ -361,6 +430,12 @@ export class IterablePlayer implements Player {
     this.#preloadTopics = preloadTopics;
 
     this.#blockLoader?.setTopics(this.#preloadTopics);
+    if (this.#preloadTopics.size === 0) {
+      // The last full-preload subscription is gone: nothing is left to preload.
+      this.#onPreloadEnded("cancelled");
+    } else {
+      this.#maybeStartPreloadTelemetry();
+    }
 
     // If the player is playing, the playing state will detect any subscription changes and adjust
     // iterators accordingly. However if we are idle or already seeking then we need to manually
@@ -389,7 +464,7 @@ export class IterablePlayer implements Player {
 
   public getBatchIterator(
     topic: string,
-    options?: { start?: Time; end?: Time },
+    options?: { start?: Time; end?: Time; abort?: AbortSignal },
   ): AsyncIterableIterator<Readonly<IteratorResult>> | undefined {
     const topicSelection = new Map([[topic, { topic }]]);
 
@@ -398,7 +473,15 @@ export class IterablePlayer implements Player {
       consumptionType: "full",
       start: options?.start,
       end: options?.end,
+      abort: options?.abort,
     });
+  }
+
+  // Reuses #messageRangeSource (already independent of the live playback cursor/state machine,
+  // same source instance used by getBatchIterator) so point-in-time reads never interfere with
+  // seeking/backfilling the live playhead and can safely run concurrently with each other.
+  public async getBackfillMessages(args: GetBackfillMessagesArgs): Promise<MessageEvent[]> {
+    return (await this.#messageRangeSource?.getBackfillMessages(args)) ?? [];
   }
 
   public setParameter(_key: string, _value: ParameterValue): void {
@@ -414,6 +497,12 @@ export class IterablePlayer implements Player {
   }
 
   public close(): void {
+    // Telemetry only: a close() after the close phase completed re-runs the close state but does
+    // not emit a second start/end pair.
+    if (this.#telemetryClose === "pending" && getTelemetry().isEnabled()) {
+      this.#telemetryClose = "active";
+      this.#emitPhase("datasource.close", "start");
+    }
     this.#setState("close");
   }
 
@@ -423,6 +512,13 @@ export class IterablePlayer implements Player {
 
   public getMetadata(): ReadonlyArray<Readonly<Metadata>> {
     return this.#metadata;
+  }
+
+  /** Whether a state transition has been requested. Used to re-check after awaiting; reading
+   * through a method avoids the type checker narrowing `#nextState` to a constant across `await`
+   * boundaries */
+  #hasPendingState(): boolean {
+    return this.#nextState != undefined;
   }
 
   /** Request the state to switch to newState */
@@ -511,12 +607,14 @@ export class IterablePlayer implements Player {
       error,
     });
     this.#isPlaying = false;
+    this.#onPlaybackEnded("error");
   }
 
   // Initialize the source and player members
   async #stateInitialize(): Promise<void> {
     // emit state indicating start of initialization
     this.#queueEmitState();
+    this.#emitPhase("datasource.open", "start");
 
     try {
       const initResult = await this.#bufferedSource.initialize();
@@ -559,7 +657,7 @@ export class IterablePlayer implements Player {
       const uniqueTopics = new Map<string, Topic>();
       const duration = subtractTimes(this.#end, this.#start);
       this.#providerTopicStats = topicStats;
-      let highFrequencyTopicFound = false;
+      let hasHighFrequencyTopic = false;
 
       for (const topic of topics) {
         const existingTopic = uniqueTopics.get(topic.name);
@@ -573,14 +671,20 @@ export class IterablePlayer implements Player {
         }
         uniqueTopics.set(topic.name, topic);
 
-        if (!highFrequencyTopicFound) {
-          highFrequencyTopicFound = isTopicHighFrequency(
+        if (!hasHighFrequencyTopic) {
+          hasHighFrequencyTopic = isTopicHighFrequency({
             topicStats,
-            topic.name,
+            topic,
             duration,
-            topic.schemaName,
-            this.#alertManager,
-          );
+          });
+
+          if (hasHighFrequencyTopic) {
+            this.#alertManager.addAlert(HIGH_FREQUENCY_ALERT.id, {
+              severity: HIGH_FREQUENCY_ALERT.severity,
+              message: HIGH_FREQUENCY_ALERT.message,
+              error: new Error(HIGH_FREQUENCY_ALERT.errorMessage),
+            });
+          }
         }
       }
 
@@ -638,7 +742,9 @@ export class IterablePlayer implements Player {
       }
 
       this.#presence = PlayerPresence.PRESENT;
+      this.#emitPhase("datasource.open", "end");
     } catch (error) {
+      this.#emitPhase("datasource.open", "end", "error");
       this.#setError(`Error initializing: ${error.message}`, error);
     }
     this.#queueEmitState();
@@ -680,6 +786,7 @@ export class IterablePlayer implements Player {
 
     // set the playIterator to the seek time
     await this.#bufferImpl.stopProducer();
+    this.#lastStamp = undefined;
 
     log.debug("Initializing forward iterator from", next);
     this.#playbackIterator = this.#bufferedSource.messageIterator({
@@ -717,6 +824,9 @@ export class IterablePlayer implements Player {
       this.#start,
       this.#end,
     );
+    if (this.#samplingEnabled) {
+      this.#deserializingSource?.setSamplingWindowEnd(stopTime);
+    }
 
     log.debug(`Playing from ${toString(this.#start)} to ${toString(stopTime)}`);
 
@@ -762,7 +872,9 @@ export class IterablePlayer implements Player {
         }
 
         if (iterResult.type === "stamp" && compare(iterResult.stamp, stopTime) >= 0) {
-          this.#lastStamp = iterResult.stamp;
+          if (!this.#lastStamp || compare(iterResult.stamp, this.#lastStamp) > 0) {
+            this.#lastStamp = iterResult.stamp;
+          }
           break;
         }
 
@@ -784,7 +896,9 @@ export class IterablePlayer implements Player {
     this.#messages = messageEvents;
     this.#presence = PlayerPresence.PRESENT;
     this.#queueEmitState();
-    this.#setState("idle");
+    // `startPlayback()` may have been called while still in "initialize"/"start-play" setting `#isPlaying` before we ever reach "idle". Honor it
+    // here instead of always going idle
+    this.#setState(this.#isPlaying ? "play" : "idle");
   }
 
   // Process a seek request. The seek is performed by requesting a getBackfillMessages from the source.
@@ -817,11 +931,21 @@ export class IterablePlayer implements Player {
 
     try {
       this.#abort = new AbortController();
-      const messages = await this.#bufferedSource.getBackfillMessages({
+      const backfillMessages = await this.#bufferedSource.getBackfillMessages({
         topics: this.#allTopics,
         time: targetTime,
         abortSignal: this.#abort.signal,
       });
+      // An optional, source-supplied hook may expand the backfill before emit (e.g. replaying a
+      // video GOP so a P/B-frame is decodable). When no hook is supplied the raw backfill is used
+      // unchanged, keeping the player itself free of codec-specific knowledge.
+      const messages = this.#expandBackfill
+        ? await this.#expandBackfill(
+            backfillMessages,
+            this.#bufferedSource.getBackfillMessages.bind(this.#bufferedSource),
+            () => this.#abort?.signal,
+          )
+        : backfillMessages;
 
       // We've successfully loaded the messages and will emit those, no longer need the ackTimeout
       clearTimeout(seekAckTimeout);
@@ -836,6 +960,20 @@ export class IterablePlayer implements Player {
       this.#presence = PlayerPresence.PRESENT;
       this.#queueEmitState();
       await this.#resetPlaybackIterator();
+
+      // When seeking while playing, park the cursor on the seek target until the emitted frame is
+      // actually rendered. The render barrier (the panel `done` callback) now waits for in-flight
+      // video decode, so awaiting the emit blocks here until the seek frame is painted instead of
+      // resuming playback and racing the video forward to catch up.
+      if (this.#isPlaying) {
+        await this.#queueEmitState.currentPromise;
+        if (this.#hasPendingState()) {
+          return;
+        }
+        this.#lastTickMillis = undefined;
+        this.#lastRangeMillis = undefined;
+      }
+
       this.#setState(this.#isPlaying ? "play" : "idle");
     } catch (e: unknown) {
       const err = e as Error;
@@ -878,7 +1016,15 @@ export class IterablePlayer implements Player {
       return;
     }
 
+    this.#publishMemoryInfo();
+
     const messages = this.#messages;
+
+    // First non-empty batch delivered to subscribers since open (once per player).
+    if (!this.#firstMessageSeen && messages.length > 0) {
+      this.#firstMessageSeen = true;
+      this.#emitPhase("datasource.firstMessage", "instant");
+    }
 
     // After we emit the messages we clear the outgoing message array so we do not emit the messages again
     // Use a stable EMPTY_ARRAY so we don't keep emitting a new messages reference as if messages have changed
@@ -957,6 +1103,9 @@ export class IterablePlayer implements Player {
     // The end time is inclusive.
     const targetTime = add(this.#currentTime, fromMillis(rangeMillis));
     const end: Time = clampTime(targetTime, this.#start, this.#untilTime ?? this.#end);
+    if (this.#samplingEnabled) {
+      this.#deserializingSource?.setSamplingWindowEnd(end);
+    }
 
     // If a lastStamp is available from the previous tick we check the stamp against our current
     // tick's end time. If this stamp is after our current tick's end time then we don't need to
@@ -973,7 +1122,6 @@ export class IterablePlayer implements Player {
         this.#currentTime = end;
         this.#messages = [];
         this.#queueEmitState();
-
         if (this.#untilTime && compare(this.#currentTime, this.#untilTime) >= 0) {
           this.pausePlayback();
         }
@@ -1077,6 +1225,10 @@ export class IterablePlayer implements Player {
   async #stateIdle() {
     assert(this.#abort == undefined, "Invariant: some other abort controller exists");
 
+    // Entering idle while still playing means playback reached the end of the data (auto-pause).
+    if (this.#isPlaying) {
+      this.#onPlaybackEnded("end");
+    }
     this.#isPlaying = false;
     this.#presence = PlayerPresence.PRESENT;
 
@@ -1184,19 +1336,50 @@ export class IterablePlayer implements Player {
 
   async #stateClose() {
     this.#isPlaying = false;
+    this.#onPlaybackEnded("close");
 
-    await this.#blockLoader?.stopLoading();
-    await this.#blockLoadingProcess;
-    await this.#bufferImpl.terminate();
-    await this.#playbackIterator?.return?.();
-    this.#playbackIterator = undefined;
-    await this.#iterableSource.terminate?.();
+    try {
+      await this.#blockLoader?.stopLoading();
+      await this.#blockLoadingProcess;
+      await this.#bufferImpl.terminate();
+      await this.#playbackIterator?.return?.();
+      this.#playbackIterator = undefined;
+      await this.#iterableSource.terminate?.();
+    } catch (err: unknown) {
+      this.#onCloseEnded("error");
+      throw err;
+    }
+    this.#onCloseEnded(undefined);
     this.#resolveIsClosed();
   }
 
   async #startBlockLoading() {
-    await this.#blockLoader?.startLoading({
+    const blockLoader = this.#blockLoader;
+    if (!blockLoader) {
+      return;
+    }
+    this.#blockLoadingStarted = true;
+    this.#maybeStartPreloadTelemetry();
+    try {
+      await this.#loadBlocks(blockLoader);
+    } catch (err: unknown) {
+      this.#onPreloadEnded("error");
+      throw err;
+    }
+    // startLoading() only returns once stopped (close) — if the full range was not covered by
+    // then, the preload phase ends as cancelled.
+    this.#onPreloadEnded("cancelled");
+  }
+
+  async #loadBlocks(blockLoader: BlockLoader) {
+    await blockLoader.startLoading({
       progress: async (progress) => {
+        if (
+          this.#telemetryPreload === "active" &&
+          coversFullRange(progress.fullyLoadedFractionRanges)
+        ) {
+          this.#onPreloadEnded(undefined);
+        }
         this.#progress = {
           fullyLoadedFractionRanges: this.#progress.fullyLoadedFractionRanges,
           messageCache: progress.messageCache,
@@ -1213,5 +1396,103 @@ export class IterablePlayer implements Player {
         this.#queueEmitState();
       },
     });
+  }
+  /**
+   * Emit a telemetry lifecycle event (scope "pipeline", labels `{ sourceId[, reason] }`).
+   * No-op (no label allocation) when telemetry is disabled.
+   */
+  #emitPhase(name: TelemetryEventName, phase: TelemetryPhase, reason?: string): void {
+    const telemetry = getTelemetry();
+    if (!telemetry.isEnabled()) {
+      return;
+    }
+    this.#telemetryLabels ??= Object.freeze({ sourceId: this.#sourceId });
+    telemetry.event(
+      name,
+      phase,
+      "pipeline",
+      reason == undefined ? this.#telemetryLabels : { sourceId: this.#sourceId, reason },
+    );
+  }
+
+  /**
+   * Gauges every `progress.memoryInfo` entry as `pipeline.memory.<lowerCamelCaseKey>` (e.g.
+   * "Buffered messages" → `pipeline.memory.bufferedMessages`; bytes, label `{ sourceId }`).
+   * Called from the debounced state emit rather than at the three merge sites: the idle-state
+   * merge runs on every buffered-range change (i.e. per new timestamp while the read-ahead fills),
+   * whereas emits are bounded by the tick / progress cadence and always carry the latest merged
+   * values.
+   */
+  #publishMemoryInfo(): void {
+    const memoryInfo = this.#progress.memoryInfo;
+    if (memoryInfo == undefined) {
+      return;
+    }
+    const telemetry = getTelemetry();
+    if (!telemetry.isEnabled()) {
+      return;
+    }
+    this.#telemetryLabels ??= Object.freeze({ sourceId: this.#sourceId });
+    for (const key in memoryInfo) {
+      const metric = memoryMetricName(key);
+      if (metric != undefined) {
+        telemetry.gauge(metric, memoryInfo[key]!, "bytes", "pipeline", this.#telemetryLabels);
+      }
+    }
+  }
+
+  #onPlaybackStarted(): void {
+    if (this.#telemetryPlaybackActive || !getTelemetry().isEnabled()) {
+      return;
+    }
+    this.#telemetryPlaybackActive = true;
+    this.#emitPhase("playback", "start");
+  }
+
+  /** reason: "pause" | "end" (auto-pause at end of data) | "error" | "close" */
+  #onPlaybackEnded(reason: string): void {
+    if (!this.#telemetryPlaybackActive) {
+      return;
+    }
+    this.#telemetryPlaybackActive = false;
+    this.#emitPhase("playback", "end", reason);
+  }
+
+  #onCloseEnded(reason: string | undefined): void {
+    if (this.#telemetryClose !== "active") {
+      return;
+    }
+    this.#telemetryClose = "done";
+    this.#emitPhase("datasource.close", "end", reason);
+  }
+
+  /**
+   * `preload` start: once per player, when block loading is running AND at least one
+   * `preloadType: "full"` subscription exists (otherwise the BlockLoader has nothing to load).
+   * `preload` end: when the BlockLoader progress first covers the full [0, 1] range; if loading
+   * stops first, end is emitted with reason "cancelled" (close, or the last `preloadType: "full"`
+   * subscription removed while loading) or "error". There is one preload phase per player: an end
+   * with a reason is final, and a later `preloadType: "full"` subscription (e.g. after a layout
+   * switch) does not restart it, so the phase always measures the first preload attempt.
+   */
+  #maybeStartPreloadTelemetry(): void {
+    if (
+      this.#telemetryPreload !== "pending" ||
+      !this.#blockLoadingStarted ||
+      this.#preloadTopics.size === 0 ||
+      !getTelemetry().isEnabled()
+    ) {
+      return;
+    }
+    this.#telemetryPreload = "active";
+    this.#emitPhase("preload", "start");
+  }
+
+  #onPreloadEnded(reason: string | undefined): void {
+    if (this.#telemetryPreload !== "active") {
+      return;
+    }
+    this.#telemetryPreload = "done";
+    this.#emitPhase("preload", "end", reason);
   }
 }

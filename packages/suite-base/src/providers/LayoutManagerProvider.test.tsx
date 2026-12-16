@@ -11,9 +11,11 @@ import { useNetworkState } from "react-use";
 
 import { useVisibilityState } from "@lichtblick/hooks";
 import { useLayoutStorage } from "@lichtblick/suite-base/context/LayoutStorageContext";
+import { RemoteLayoutFavoritesStorageContext } from "@lichtblick/suite-base/context/RemoteLayoutFavoritesStorageContext";
 import { useRemoteLayoutStorage } from "@lichtblick/suite-base/context/RemoteLayoutStorageContext";
+import { UserProfileStorageContext } from "@lichtblick/suite-base/context/UserProfileStorageContext";
 import LayoutManagerProvider from "@lichtblick/suite-base/providers/LayoutManagerProvider";
-import { SetOnlineProps } from "@lichtblick/suite-base/services/ILayoutManager";
+import LayoutManager from "@lichtblick/suite-base/services/LayoutManager/LayoutManager";
 import MockLayoutManager from "@lichtblick/suite-base/services/LayoutManager/MockLayoutManager";
 
 // Mock dependencies
@@ -48,8 +50,8 @@ describe("LayoutManagerProvider", () => {
 
     await waitFor(() => {
       expect(mockLayoutManager.setOnline).toHaveBeenCalledTimes(2);
-      expect(mockLayoutManager.setOnline).toHaveBeenCalledWith({ online: true } as SetOnlineProps);
-      expect(mockLayoutManager.setOnline).toHaveBeenCalledWith({ online: false } as SetOnlineProps);
+      expect(mockLayoutManager.setOnline).toHaveBeenCalledWith({ online: true });
+      expect(mockLayoutManager.setOnline).toHaveBeenCalledWith({ online: false });
     });
   });
 
@@ -89,5 +91,30 @@ describe("LayoutManagerProvider", () => {
     await waitFor(() => {
       expect(mockLayoutManager.syncWithRemote).toHaveBeenCalledTimes(0);
     });
+  });
+
+  it("should give the favorites storages to the layout manager and load favorites", () => {
+    // Given
+    const userProfile = { getUserProfile: jest.fn(), setUserProfile: jest.fn() };
+    const remoteFavorites = {
+      getFavoriteLayoutIds: jest.fn(),
+      addFavoriteLayout: jest.fn(),
+      removeFavoriteLayout: jest.fn(),
+    };
+
+    // When
+    render(
+      <UserProfileStorageContext.Provider value={userProfile}>
+        <RemoteLayoutFavoritesStorageContext.Provider value={remoteFavorites}>
+          <LayoutManagerProvider />
+        </RemoteLayoutFavoritesStorageContext.Provider>
+      </UserProfileStorageContext.Provider>,
+    );
+
+    // Then
+    expect(jest.mocked(LayoutManager)).toHaveBeenCalledWith(
+      expect.objectContaining({ userProfile, remoteFavorites }),
+    );
+    expect(mockLayoutManager.loadFavorites).toHaveBeenCalled();
   });
 });
