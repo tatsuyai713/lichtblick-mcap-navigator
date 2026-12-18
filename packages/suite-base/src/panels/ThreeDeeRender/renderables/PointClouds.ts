@@ -37,6 +37,7 @@ import type { AnyRendererSubscription, IRenderer } from "../IRenderer";
 import { BaseUserData, Renderable } from "../Renderable";
 import { PartialMessage, PartialMessageEvent, SceneExtension } from "../SceneExtension";
 import { SettingsTreeEntry, SettingsTreeNodeWithActionHandler } from "../SettingsManager";
+import { fixedCloud } from "../fixedMessages";
 import { POINTCLOUD_DATATYPES as FOXGLOVE_POINTCLOUD_DATATYPES } from "../foxglove";
 import {
   normalizeByteArray,
@@ -864,7 +865,9 @@ export class PointClouds extends SceneExtension<PointCloudHistoryRenderable> {
 
   #handleRosPointCloud = (messageEvent: PartialMessageEvent<PointCloud2>): void => {
     const { topic, schemaName } = messageEvent;
-    const pointCloud = normalizePointCloud2(messageEvent.message);
+    const pointCloud = schemaName.includes("fixedsized_msgs")
+      ? fixedCloud(messageEvent.message)
+      : normalizePointCloud2(messageEvent.message);
     const receiveTime = toNanoSec(messageEvent.receiveTime);
     const messageTime = toNanoSec(pointCloud.header.stamp);
     const frameId = pointCloud.header.frame_id;

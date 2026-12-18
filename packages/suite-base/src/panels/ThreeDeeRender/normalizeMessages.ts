@@ -37,11 +37,13 @@ export type LegacyFrameTransform = {
   transform: LegacyTransform;
 };
 
+import { fixedString, nanos } from "./fixedMessages";
+
 export function normalizeTime(time: Partial<Time> | undefined): Time {
   if (!time) {
     return { sec: 0, nsec: 0 };
   }
-  return { sec: time.sec ?? 0, nsec: time.nsec ?? 0 };
+  return { sec: time.sec ?? 0, nsec: nanos(time) };
 }
 
 export function normalizeByteArray(byteArray: unknown): Uint8Array {
@@ -145,7 +147,7 @@ export function normalizePose(pose: PartialMessage<Pose> | undefined): Pose {
 
 export function normalizeHeader(header: PartialMessage<Header> | undefined): Header {
   return {
-    frame_id: header?.frame_id ?? "",
+    frame_id: fixedString(header?.frame_id),
     stamp: normalizeTime(header?.stamp),
     seq: header?.seq,
   };

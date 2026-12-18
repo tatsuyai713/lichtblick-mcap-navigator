@@ -9,6 +9,7 @@ import { CompressedImage, RawImage } from "@foxglove/schemas";
 
 import { PartialMessage } from "@lichtblick/suite-base/panels/ThreeDeeRender/SceneExtension";
 
+import { fixedString } from "../../fixedMessages";
 import { CompressedVideo } from "./ImageTypes";
 import { normalizeByteArray, normalizeHeader, normalizeTime } from "../../normalizeMessages";
 import { Image as RosImage, CompressedImage as RosCompressedImage } from "../../ros";
@@ -21,6 +22,8 @@ function normalizeImageData(data: unknown): Int8Array | Uint8Array {
     return new Uint8Array(0);
   } else if (data instanceof Int8Array || data instanceof Uint8Array) {
     return data;
+  } else if (Array.isArray(data)) {
+    return Uint8Array.from(data);
   } else {
     return new Uint8Array(0);
   }
@@ -31,7 +34,7 @@ export function normalizeRosImage(message: PartialMessage<RosImage>): RosImage {
     header: normalizeHeader(message.header),
     height: message.height ?? 0,
     width: message.width ?? 0,
-    encoding: message.encoding ?? "",
+    encoding: fixedString(message.encoding),
     is_bigendian: message.is_bigendian ?? false,
     step: message.step ?? 0,
     data: normalizeImageData(message.data),
@@ -54,7 +57,7 @@ export function normalizeRawImage(message: PartialMessage<RawImage>): RawImage {
     frame_id: message.frame_id ?? "",
     height: message.height ?? 0,
     width: message.width ?? 0,
-    encoding: message.encoding ?? "",
+    encoding: fixedString(message.encoding),
     step: message.step ?? 0,
     data: normalizeImageData(message.data),
   };

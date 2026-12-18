@@ -902,6 +902,11 @@ export class IterablePlayer implements Player {
     this.#messages = messageEvents;
     this.#presence = PlayerPresence.PRESENT;
     this.#queueEmitState();
+    // A layout change during the initial read can request backfill for new subscriptions.
+    if (this.#seekTarget) {
+      this.#setState("seek-backfill");
+      return;
+    }
     // `startPlayback()` may have been called while still in "initialize"/"start-play" setting `#isPlaying` before we ever reach "idle". Honor it
     // here instead of always going idle
     this.#setState(this.#isPlaying ? "play" : "idle");

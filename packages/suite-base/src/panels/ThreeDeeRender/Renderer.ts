@@ -5,6 +5,7 @@
 // License, v2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at http://mozilla.org/MPL/2.0/
 
+import { fixedString } from "./fixedMessages";
 import type { FrameTransform, FrameTransforms, SceneUpdate } from "@foxglove/schemas";
 import EventEmitter from "eventemitter3";
 import { quat, vec3 } from "gl-matrix";
@@ -1176,7 +1177,7 @@ export class Renderer extends EventEmitter<RendererEvents> implements IRenderer 
     // Extract coordinate frame IDs from all incoming messages
     if (maybeHasHeader.header) {
       // If this message has a Header, scrape the frame_id from it
-      const frameId = maybeHasHeader.header.frame_id ?? "";
+      const frameId = fixedString(maybeHasHeader.header.frame_id);
       this.addCoordinateFrame(frameId);
     } else if (Array.isArray(maybeHasMarkers.markers)) {
       // If this message has an array called markers, scrape frame_id from all markers

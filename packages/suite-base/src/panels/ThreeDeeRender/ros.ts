@@ -350,6 +350,17 @@ addRosDataType(OCCUPANCY_GRID_DATATYPES, "nav_msgs/OccupancyGrid");
 
 export const POINTCLOUD_DATATYPES = new Set<string>();
 addRosDataType(POINTCLOUD_DATATYPES, "sensor_msgs/PointCloud2");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/HesaiAt128PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/HesaiAtxPointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/HesaiJt128PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/HesaiQt128PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/HesaiQt64PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/OusterOs1PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/OusterOs2PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/VelodyneHdl64ePointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/VelodyneVlp16PointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/VelodyneVlp32cPointCloud");
+addRosDataType(POINTCLOUD_DATATYPES, "fixedsized_msgs/VelodyneVls128PointCloud");
 
 export const LASERSCAN_DATATYPES = new Set<string>();
 addRosDataType(LASERSCAN_DATATYPES, "sensor_msgs/LaserScan");
@@ -374,6 +385,27 @@ addRosDataType(CAMERA_INFO_DATATYPES, "sensor_msgs/CameraInfo");
 
 export const IMAGE_DATATYPES = new Set<string>();
 addRosDataType(IMAGE_DATATYPES, "sensor_msgs/Image");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImage360pYuy2");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageFullHdBgr8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageFullHdDepth16");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageFullHdMono8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageFullHdRgb8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageHdBgr8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageHdDepth16");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageHdMono8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageHdRgb8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageQhdBgr8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageQhdDepth16");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageQhdMono8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageQhdRgb8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageUhd4kBgr8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageUhd4kDepth16");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageUhd4kMono8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageUhd4kRgb8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageVgaBgr8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageVgaDepth16");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageVgaMono8");
+addRosDataType(IMAGE_DATATYPES, "fixedsized_msgs/FixedImageVgaRgb8");
 
 export const COMPRESSED_IMAGE_DATATYPES = new Set<string>();
 addRosDataType(COMPRESSED_IMAGE_DATATYPES, "sensor_msgs/CompressedImage");

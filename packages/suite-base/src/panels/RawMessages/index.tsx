@@ -46,6 +46,8 @@ import {
 } from "@lichtblick/suite-base/panels/RawMessagesCommon/utils";
 import { useJsonTreeTheme } from "@lichtblick/suite-base/util/globalConstants";
 
+import { fixedSummary } from "../ThreeDeeRender/fixedMessages";
+
 function RawMessages(props: PropsRawMessages) {
   const {
     palette: { mode: themePreference },
@@ -157,6 +159,7 @@ function RawMessages(props: PropsRawMessages) {
         })
       : {};
 
+    const summary = fixedSummary(topic?.schemaName, baseItem.messageEvent.message);
     return (
       <Stack
         className={classes.topic}
@@ -165,6 +168,7 @@ function RawMessages(props: PropsRawMessages) {
         paddingLeft={0.75}
         data-testid="panel-scroll-container"
       >
+        {summary != undefined && <Typography whiteSpace="pre-wrap">{summary}</Typography>}
         <Metadata
           data={data}
           diffData={diffData}
